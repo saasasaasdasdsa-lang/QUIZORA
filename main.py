@@ -10,7 +10,6 @@ from telegram.ext import (
     CommandHandler,
     CallbackQueryHandler,
     ContextTypes,
-    filters,
 )
 
 import database
@@ -23,7 +22,9 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
-# Starter GK question bank
+logger = logging.getLogger(__name__)
+
+# GK QUESTION BANK
 QUESTIONS = [
     ("ഇന്ത്യയുടെ തലസ്ഥാനം ഏതാണ്?",
      ["Mumbai", "New Delhi", "Kolkata", "Chennai"], 1),
@@ -77,16 +78,23 @@ def job_exists(application, chat_id):
     return bool(application.job_queue.get_jobs_by_name(name))
 
 
-async def send_question(context: ContextTypes.DEFAULT_TYPE):
-    chat_id = context.job.data
+async def send_question(context, chat_id=None):
+    # Scheduled question or immediate question
+    if chat_id is None:
+        if context.job is None:
+            return False
+        chat_id = context.job.data
 
     question, options, correct = random.choice(QUESTIONS)
 
     question_id = database.save_question(
-        chat_id, question, correct
+        chat_id,
+        question,
+        correct
     )
 
     keyboard = []
+
     for index, option in enumerate(options):
         keyboard.append([
             InlineKeyboardButton(
@@ -96,10 +104,13 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE):
         ])
 
     keyboard.append([
-        InlineKeyboardButton("QUIZORA GK QUIZ", callback_data="info")
+        InlineKeyboardButton(
+            "QUIZORA GK QUIZ",
+            callback_data="info"
+        )
     ])
 
-    text = (
+    message_text = (
         "🧠 QUIZORA GK QUIZ\n\n"
         f"❓ {question}\n\n"
         "👇 ശരിയായ ഉത്തരം തിരഞ്ഞെടുക്കൂ!\n\n"
@@ -109,19 +120,26 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=text,
+            text=message_text,
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
+
+        logger.info("Question sent successfully to %s", chat_id)
+        return True
+
     except Exception:
-        logging.exception("Could not send quiz to %s", chat_id)
+        logger.exception("Could not send question to %s", chat_id)
+        return False
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🧠 Welcome to QUIZORA!\n\n"
         "GK Quiz Bot ആണ് ഞാൻ.\n\n"
-        "ഗ്രൂപ്പിൽ എന്നെ add ചെയ്ത് /quiz കൊടുത്ത് Quiz തുടങ്ങാം.\n\n"
-        "/score - നിങ്ങളുടെ points\n"
+        "ഗ്രൂപ്പിൽ എന്നെ Add ചെയ്ത് /quiz കൊടുത്ത് Quiz തുടങ്ങാം.\n\n"
+        "/quiz - Start Quiz\n"
+        "/stopquiz - Stop Quiz\n"
+        "/score - Your Points\n"
         "/top - Leaderboard"
     )
 
@@ -131,11 +149,9 @@ async def quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if chat.type not in ("group", "supergroup"):
         await update.message.reply_text(
-            "ഗ്രൂപ്പിൽ /quiz ഉപയോഗിക്കൂ."
+            "❌ ഗ്രൂപ്പിൽ മാത്രം /quiz ഉപയോഗിക്കാം."
         )
         return
-
-    database.register_group(chat.id, chat.title or "Telegram Group")
 
     if job_exists(context.application, chat.id):
         await update.message.reply_text(
@@ -143,59 +159,118 @@ async def quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    context.job_queue.run_repeating(
-        send_question,
-        interval=3600,
-        first=0,
-        data=chat.id,
-        name=f"quiz_{chat.id}",
+    database.register_group(
+        chat.id,
+        chat.title or "Telegram Group"
     )
 
-    await update.message.reply_text(
-        "🎉 QUIZORA QUIZ STARTED!\n\n"
-        "ഇനി ഓരോ മണിക്കൂറിലും പുതിയ GK Question വരും.\n"
-        "ശരിയുത്തരത്തിന് +10 Points ലഭിക്കും!"
-    )
+    try:
+        # Send first question immediately
+        await update.message.reply_text(
+            "🎉 QUIZORA QUIZ STARTED!\n\n"
+            "ആദ്യത്തെ ചോദ്യം ഇതാ! 🧠\n"
+            "ഇനി ഓരോ മണിക്കൂറിലും പുതിയ ചോദ്യം വരും.\n"
+            "ശരിയുത്തരത്തിന് +10 Points ലഭിക്കും!"
+        )
+
+        sent = await send_question(
+            context,
+            chat.id
+        )
+
+        # Schedule next question after one hour
+        context.job_queue.run_repeating(
+            send_question,
+            interval=3600,
+            first=3600,
+            data=chat.id,
+            name=f"quiz_{chat.id}",
+        )
+
+        if not sent:
+            await update.message.reply_text(
+                "⚠️ Question അയക്കാൻ കഴിഞ്ഞില്ല. "
+                "Bot-ന് ഗ്രൂപ്പിൽ message അയക്കാനുള്ള permission ഉണ്ടോ എന്ന് പരിശോധിക്കുക."
+            )
+
+    except Exception:
+        logger.exception("Quiz start failed")
+
+        await update.message.reply_text(
+            "❌ Quiz ആരംഭിക്കാൻ കഴിഞ്ഞില്ല. Hosting logs പരിശോധിക്കുക."
+        )
 
 
 async def stopquiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
-    member = await context.bot.get_chat_member(
-        chat.id, update.effective_user.id
-    )
 
-    if member.status not in ("administrator", "creator"):
+    if chat.type not in ("group", "supergroup"):
         await update.message.reply_text(
-            "❌ ഈ command ഉപയോഗിക്കാൻ Group Admin ആയിരിക്കണം."
+            "ഗ്രൂപ്പിൽ മാത്രം ഈ command ഉപയോഗിക്കാം."
         )
         return
 
-    jobs = context.job_queue.get_jobs_by_name(f"quiz_{chat.id}")
+    try:
+        member = await context.bot.get_chat_member(
+            chat.id,
+            update.effective_user.id
+        )
 
-    for job in jobs:
-        job.schedule_removal()
+        if member.status not in ("administrator", "creator"):
+            await update.message.reply_text(
+                "❌ ഈ command ഉപയോഗിക്കാൻ Group Admin ആയിരിക്കണം."
+            )
+            return
 
-    database.stop_group(chat.id)
+        jobs = context.job_queue.get_jobs_by_name(
+            f"quiz_{chat.id}"
+        )
 
-    await update.message.reply_text(
-        "🛑 QUIZORA Quiz stopped!"
-    )
+        for job in jobs:
+            job.schedule_removal()
+
+        database.stop_group(chat.id)
+
+        await update.message.reply_text(
+            "🛑 QUIZORA Quiz stopped!"
+        )
+
+    except Exception:
+        logger.exception("Stop quiz error")
+        await update.message.reply_text(
+            "❌ Quiz stop ചെയ്യാൻ കഴിഞ്ഞില്ല."
+        )
 
 
 async def answer_question(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
 ):
     query = update.callback_query
-    await query.answer()
+
+    if query.data == "info":
+        await query.answer(
+            "🧠 QUIZORA GK QUIZ",
+            show_alert=True
+        )
+        return
 
     if not query.data.startswith("answer:"):
-        await query.answer("QUIZORA GK QUIZ", show_alert=True)
+        await query.answer()
         return
 
     try:
         _, question_id, selected = query.data.split(":")
+
         question_id = int(question_id)
         selected = int(selected)
+
+        if query.message is None:
+            await query.answer(
+                "Question not found.",
+                show_alert=True
+            )
+            return
 
         result = database.submit_answer(
             question_id=question_id,
@@ -209,27 +284,37 @@ async def answer_question(
         if result == "correct":
             await query.answer(
                 "🎉 Correct Answer! +10 Points",
-                show_alert=True,
+                show_alert=True
             )
+
         elif result == "wrong":
             await query.answer(
                 "❌ Wrong Answer! Better luck next time.",
-                show_alert=True,
+                show_alert=True
             )
+
         elif result == "already_answered":
             await query.answer(
-                "⚠️ ഈ ചോദ്യത്തിന് നിങ്ങൾ ഉത്തരം നൽകി കഴിഞ്ഞു!",
-                show_alert=True,
+                "⚠️ നിങ്ങൾ ഈ ചോദ്യത്തിന് ഉത്തരം നൽകി കഴിഞ്ഞു!",
+                show_alert=True
             )
+
         else:
             await query.answer(
-                "Question not found.",
-                show_alert=True,
+                "⚠️ Question not found.",
+                show_alert=True
             )
 
     except Exception:
-        logging.exception("Answer error")
-        await query.answer("Something went wrong.", show_alert=True)
+        logger.exception("Answer error")
+
+        try:
+            await query.answer(
+                "Something went wrong.",
+                show_alert=True
+            )
+        except Exception:
+            pass
 
 
 async def score(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -245,7 +330,7 @@ async def score(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        f"🏆 YOUR QUIZORA SCORE\n\n"
+        "🏆 YOUR QUIZORA SCORE\n\n"
         f"👤 {update.effective_user.first_name}\n"
         f"⭐ Points: {result['points']}\n"
         f"✅ Correct Answers: {result['correct_answers']}"
@@ -253,7 +338,9 @@ async def score(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    rows = database.get_leaderboard(update.effective_chat.id)
+    rows = database.get_leaderboard(
+        update.effective_chat.id
+    )
 
     if not rows:
         await update.message.reply_text(
@@ -261,19 +348,20 @@ async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    text = "🏆 QUIZORA LEADERBOARD\n\n"
+    message = "🏆 QUIZORA LEADERBOARD\n\n"
 
     for index, row in enumerate(rows, start=1):
         name = row["first_name"] or row["username"] or "Player"
-        text += (
+
+        message += (
             f"{index}. {name} — {row['points']} Points\n"
         )
 
-    await update.message.reply_text(text)
+    await update.message.reply_text(message)
 
 
 async def restore_quizzes(application: Application):
-    # Existing active groups resume with the next question in one hour.
+    # Restore previously active groups after bot restart
     for group in database.get_active_groups():
         chat_id = group["chat_id"]
 
@@ -286,10 +374,22 @@ async def restore_quizzes(application: Application):
                 name=f"quiz_{chat_id}",
             )
 
+            logger.info("Restored quiz for group %s", chat_id)
+
+
+async def error_handler(
+    update: object,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    logger.error(
+        "Telegram bot error",
+        exc_info=context.error
+    )
+
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN missing in .env file")
+        raise RuntimeError("BOT_TOKEN missing in environment variables")
 
     database.init_db()
 
@@ -300,16 +400,34 @@ def main():
         .build()
     )
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("quiz", quiz))
-    application.add_handler(CommandHandler("stopquiz", stopquiz))
-    application.add_handler(CommandHandler("score", score))
-    application.add_handler(CommandHandler("top", top))
+    application.add_handler(
+        CommandHandler("start", start)
+    )
+
+    application.add_handler(
+        CommandHandler("quiz", quiz)
+    )
+
+    application.add_handler(
+        CommandHandler("stopquiz", stopquiz)
+    )
+
+    application.add_handler(
+        CommandHandler("score", score)
+    )
+
+    application.add_handler(
+        CommandHandler("top", top)
+    )
+
     application.add_handler(
         CallbackQueryHandler(answer_question)
     )
 
+    application.add_error_handler(error_handler)
+
     print("QUIZORA BOT STARTING...")
+
     application.run_polling()
 
 
