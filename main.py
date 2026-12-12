@@ -22,6 +22,7 @@ from telegram.ext import (
 )
 
 import database
+import features
 from questions import QUESTIONS_ML, QUESTIONS_EN
 
 load_dotenv()
@@ -164,68 +165,6 @@ async def send_question(context, chat_id=None):
         return False
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-
-    if user:
-        database.register_user(
-            user.id,
-            user.username,
-            user.first_name
-        )
-
-    if chat and chat.type in ("group", "supergroup"):
-        track_group(update)
-
-    bot_info = await context.bot.get_me()
-
-    add_url = (
-        f"https://t.me/{bot_info.username}?startgroup=true"
-    )
-
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "➕ ADD ME TO YOUR GROUP",
-                url=add_url
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📢 CHANNEL UPDATES",
-                url=CHANNEL_URL
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "❓ HELP & COMMANDS",
-                callback_data="help"
-            )
-        ]
-    ]
-
-    message = (
-        "🧠 WELCOME TO QUIZORA GK QUIZ!\n\n"
-        "നിങ്ങളുടെ അറിവ് പരീക്ഷിക്കാൻ തയ്യാറാണോ? 🎯\n\n"
-        "QUIZORA ഒരു General Knowledge Quiz Bot ആണ്.\n\n"
-        "✨ ദിവസേന പുതിയ GK ചോദ്യങ്ങൾ\n"
-        "🏆 ശരിയുത്തരത്തിന് +10 Points\n"
-        "🥇 Group Leaderboard\n"
-        "📊 Personal Score Tracking\n"
-        "🌍 Malayalam & English GK Questions\n\n"
-        "നിങ്ങളുടെ സുഹൃത്തുക്കളോടൊപ്പം മത്സരിക്കൂ!\n"
-        "നിങ്ങളുടെ ഗ്രൂപ്പിൽ QUIZORA Add ചെയ്ത് "
-        "Quiz ആരംഭിക്കൂ. 🚀\n\n"
-        "📢 Updates അറിയാൻ ഞങ്ങളുടെ Channel Join ചെയ്യൂ!"
-    )
-
-    await update.message.reply_text(
-        message,
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_group(update)
 
@@ -358,6 +297,8 @@ async def answer_question(update: Update, context: ContextTypes.DEFAULT_TYPE):
             selected_option=int(selected)
         )
 
+        features.record_answer(query, result)
+
         responses = {
             "correct": "🎉 Correct Answer! +10 Points",
             "wrong": "❌ Wrong Answer! Better luck next time.",
@@ -431,7 +372,7 @@ async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         await update.message.reply_text(
-            "🔒 This command is for admins only!"
+            "🔒 Admins only!"
         )
         return
 
@@ -449,9 +390,9 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         await update.message.reply_text(
-            "🔒 This command is for admins only.\n\n"
-            "🧠 QUIZORA is a GK Quiz Bot.\n"
-            "Advertisements are not allowed."
+            "🔒 Admins only!\n\n"
+            "Sorry, this is not an advertising bot. "
+            "Only quizzes here. 🧠"
         )
         return
 
@@ -547,7 +488,9 @@ def main():
         .build()
     )
 
-    application.add_handler(CommandHandler("start", start))
+    # features must be registered first (menu and /start)
+    features.setup(application)
+
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("quiz", quiz))
     application.add_handler(CommandHandler("stopquiz", stopquiz))
