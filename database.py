@@ -54,12 +54,43 @@ def init_db():
             )
         """)
 
+        # Users who started the bot privately
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+
+def register_user(user_id, username, first_name):
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO users (user_id, username, first_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name
+        """, (user_id, username, first_name))
+
+
+def register_group_for_broadcast(chat_id, title):
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO groups (chat_id, title, active)
+            VALUES (?, ?, 0)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                title = excluded.title
+        """, (chat_id, title))
+
 
 def register_group(chat_id, title):
     with get_connection() as conn:
         conn.execute("""
-            INSERT INTO groups (chat_id, title)
-            VALUES (?, ?)
+            INSERT INTO groups (chat_id, title, active)
+            VALUES (?, ?, 1)
             ON CONFLICT(chat_id) DO UPDATE SET
                 title = excluded.title,
                 active = 1
@@ -68,9 +99,58 @@ def register_group(chat_id, title):
 
 def get_active_groups():
     with get_connection() as conn:
-        return conn.execute(
-            "SELECT chat_id, title FROM groups WHERE active = 1"
+        return conn.execute("""
+            SELECT chat_id, title
+            FROM groups
+            WHERE active = 1
+        """).fetchall()
+
+
+def get_broadcast_chats():
+    with get_connection() as conn:
+        users = conn.execute(
+            "SELECT user_id FROM users"
         ).fetchall()
+
+        groups = conn.execute(
+            "SELECT chat_id FROM groups"
+        ).fetchall()
+
+        chat_ids = set()
+
+        for user in users:
+            chat_ids.add(user["user_id"])
+
+        for group in groups:
+            chat_ids.add(group["chat_id"])
+
+        return list(chat_ids)
+
+
+def get_stats():
+    with get_connection() as conn:
+        users = conn.execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        groups = conn.execute(
+            "SELECT COUNT(*) FROM groups"
+        ).fetchone()[0]
+
+        active = conn.execute(
+            "SELECT COUNT(*) FROM groups WHERE active = 1"
+        ).fetchone()[0]
+
+        players = conn.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM scores"
+        ).fetchone()[0]
+
+        return {
+            "users": users,
+            "groups": groups,
+            "active": active,
+            "players": players,
+        }
 
 
 def save_question(chat_id, question, correct_option):
@@ -80,28 +160,44 @@ def save_question(chat_id, question, correct_option):
             (chat_id, question, correct_option)
             VALUES (?, ?, ?)
         """, (chat_id, question, correct_option))
+
         return cursor.lastrowid
 
 
-def submit_answer(question_id, chat_id, user_id, username,
-                  first_name, selected_option):
+def submit_answer(
+    question_id,
+    chat_id,
+    user_id,
+    username,
+    first_name,
+    selected_option
+):
     with get_connection() as conn:
         question = conn.execute("""
-            SELECT correct_option FROM quiz_history
+            SELECT correct_option
+            FROM quiz_history
             WHERE id = ? AND chat_id = ?
         """, (question_id, chat_id)).fetchone()
 
         if question is None:
             return None
 
-        correct = int(selected_option == question["correct_option"])
+        correct = int(
+            selected_option == question["correct_option"]
+        )
 
         try:
             conn.execute("""
                 INSERT INTO answers
                 (question_id, user_id, selected_option, is_correct)
                 VALUES (?, ?, ?, ?)
-            """, (question_id, user_id, selected_option, correct))
+            """, (
+                question_id,
+                user_id,
+                selected_option,
+                correct
+            ))
+
         except sqlite3.IntegrityError:
             return "already_answered"
 
@@ -109,13 +205,18 @@ def submit_answer(question_id, chat_id, user_id, username,
             INSERT INTO scores
             (chat_id, user_id, username, first_name, points, correct_answers)
             VALUES (?, ?, ?, ?, ?, ?)
+
             ON CONFLICT(chat_id, user_id) DO UPDATE SET
                 username = excluded.username,
                 first_name = excluded.first_name,
                 points = scores.points + excluded.points,
-                correct_answers = scores.correct_answers + excluded.correct_answers
+                correct_answers =
+                    scores.correct_answers + excluded.correct_answers
         """, (
-            chat_id, user_id, username, first_name,
+            chat_id,
+            user_id,
+            username,
+            first_name,
             10 if correct else 0,
             1 if correct else 0
         ))
@@ -125,13 +226,11 @@ def submit_answer(question_id, chat_id, user_id, username,
 
 def get_score(chat_id, user_id):
     with get_connection() as conn:
-        result = conn.execute("""
+        return conn.execute("""
             SELECT points, correct_answers
             FROM scores
             WHERE chat_id = ? AND user_id = ?
         """, (chat_id, user_id)).fetchone()
-
-        return result
 
 
 def get_leaderboard(chat_id, limit=10):
@@ -148,7 +247,8 @@ def get_leaderboard(chat_id, limit=10):
 def stop_group(chat_id):
     with get_connection() as conn:
         conn.execute("""
-            UPDATE groups SET active = 0
+            UPDATE groups
+            SET active = 0
             WHERE chat_id = ?
         """, (chat_id,))
 
