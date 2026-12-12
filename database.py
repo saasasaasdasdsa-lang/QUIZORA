@@ -1,9 +1,12 @@
-
+import os
 import sqlite3
 from pathlib import Path
 from datetime import datetime
 
-DB_PATH = Path(__file__).resolve().parent / "quizora.db"
+DB_PATH = Path(
+    os.getenv("DB_PATH")
+    or Path(__file__).resolve().parent / "quizora.db"
+)
 
 
 def get_connection():
@@ -13,6 +16,8 @@ def get_connection():
 
 
 def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
     with get_connection() as conn:
 
         conn.execute("""
