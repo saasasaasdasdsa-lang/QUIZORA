@@ -22,6 +22,7 @@ from telegram.ext import (
 )
 
 import database
+from questions import QUESTIONS_ML, QUESTIONS_EN
 
 load_dotenv()
 
@@ -38,7 +39,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-QUESTIONS = [
+BASIC_QUESTIONS = [
     ("ഇന്ത്യയുടെ തലസ്ഥാനം ഏതാണ്?",
      ["Mumbai", "New Delhi", "Kolkata", "Chennai"], 1),
 
@@ -84,6 +85,8 @@ QUESTIONS = [
     ("ഒരു ആഴ്ചയിൽ എത്ര ദിവസങ്ങളുണ്ട്?",
      ["5", "6", "7", "8"], 2),
 ]
+
+QUESTIONS = BASIC_QUESTIONS + QUESTIONS_ML + QUESTIONS_EN
 
 
 def is_owner(user_id):
