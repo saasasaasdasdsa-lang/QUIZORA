@@ -566,4 +566,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-ith full paste aki old remove akitu
