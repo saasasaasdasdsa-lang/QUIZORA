@@ -5,6 +5,8 @@ import logging
 
 from dotenv import load_dotenv
 from telegram import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
@@ -18,6 +20,7 @@ from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    ChatMemberHandler,
     ContextTypes,
 )
 
@@ -38,6 +41,7 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 BASIC_QUESTIONS = [
@@ -185,31 +189,24 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(message)
 
 
-async def quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-
-    if chat.type not in ("group", "supergroup"):
-        await update.message.reply_text(
-            "ഗ്രൂപ്പിൽ /quiz ഉപയോഗിക്കൂ."
-        )
-        return
-
+async def start_quiz_in_chat(context, chat):
+    """Shared by /quiz command and the Start Quiz button."""
     if job_exists(context.application, chat.id):
-        await update.message.reply_text(
-            "✅ QUIZORA Quiz ഇതിനകം പ്രവർത്തിക്കുന്നുണ്ട്!"
-        )
-        return
+        return False
 
     database.register_group(
         chat.id,
         chat.title or "Telegram Group"
     )
 
-    await update.message.reply_text(
-        "🎉 QUIZORA QUIZ STARTED!\n\n"
-        "ആദ്യത്തെ ചോദ്യം ഇതാ! 🧠\n"
-        "ഇനി ഓരോ മണിക്കൂറിലും പുതിയ ചോദ്യം വരും.\n"
-        "ശരിയുത്തരത്തിന് +10 Points!"
+    await context.bot.send_message(
+        chat_id=chat.id,
+        text=(
+            "🎉 QUIZORA QUIZ STARTED!\n\n"
+            "ആദ്യത്തെ ചോദ്യം ഇതാ! 🧠\n"
+            "ഇനി ഓരോ മണിക്കൂറിലും പുതിയ ചോദ്യം വരും.\n"
+            "ശരിയുത്തരത്തിന് +10 Points!"
+        ),
     )
 
     await send_question(context, chat.id)
@@ -221,6 +218,67 @@ async def quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data=chat.id,
         name=f"quiz_{chat.id}"
     )
+
+    return True
+
+
+async def quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+
+    if chat.type not in ("group", "supergroup"):
+        await update.message.reply_text(
+            "ഗ്രൂപ്പിൽ /quiz ഉപയോഗിക്കൂ."
+        )
+        return
+
+    started = await start_quiz_in_chat(context, chat)
+
+    if not started:
+        await update.message.reply_text(
+            "✅ QUIZORA Quiz ഇതിനകം പ്രവർത്തിക്കുന്നുണ്ട്!"
+        )
+
+
+async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs when the bot itself is added to a group."""
+    change = update.my_chat_member
+    chat = change.chat
+
+    if chat.type not in ("group", "supergroup"):
+        return
+
+    was_out = change.old_chat_member.status in ("left", "kicked")
+    is_in = change.new_chat_member.status in ("member", "administrator")
+
+    if not (was_out and is_in):
+        return
+
+    database.register_group_for_broadcast(
+        chat.id,
+        chat.title or "Telegram Group"
+    )
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "🧠 Quiz Start ചെയ്യൂ",
+            callback_data="startquiz"
+        )
+    ]])
+
+    try:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text=(
+                "👋 QUIZORA GK QUIZ BOT\n\n"
+                "ഈ ഗ്രൂപ്പിൽ Quiz തുടങ്ങാൻ താഴെയുള്ള ബട്ടൺ അമർത്തൂ "
+                "അല്ലെങ്കിൽ /quiz എന്ന് type ചെയ്യൂ! 🧠\n\n"
+                "🏆 ശരിയുത്തരത്തിന് +10 Points\n"
+                "⏰ ഓരോ മണിക്കൂറിലും പുതിയ ചോദ്യം"
+            ),
+            reply_markup=keyboard,
+        )
+    except TelegramError:
+        logger.exception("Welcome alert failed: %s", chat.id)
 
 
 async def stopquiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -272,6 +330,18 @@ async def answer_question(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/help - Help Menu\n\n"
             "Correct Answer = +10 Points"
         )
+        return
+
+    if query.data == "startquiz":
+        chat = query.message.chat
+
+        if await start_quiz_in_chat(context, chat):
+            await query.answer("Quiz started! 🎉")
+        else:
+            await query.answer(
+                "✅ Quiz ഇതിനകം പ്രവർത്തിക്കുന്നുണ്ട്!",
+                show_alert=True
+            )
         return
 
     if query.data == "info":
@@ -465,6 +535,22 @@ async def restore_quizzes(application: Application):
             logger.info("Restored quiz for %s", chat_id)
 
 
+async def post_init(application: Application):
+    await restore_quizzes(application)
+
+    # Command menu shown inside groups (no BotFather step needed)
+    await application.bot.set_my_commands(
+        [
+            BotCommand("quiz", "Start GK Quiz"),
+            BotCommand("stopquiz", "Stop Quiz (Admin)"),
+            BotCommand("score", "Your Points"),
+            BotCommand("top", "Leaderboard"),
+            BotCommand("help", "Help Menu"),
+        ],
+        scope=BotCommandScopeAllGroupChats(),
+    )
+
+
 async def error_handler(update, context):
     logger.error(
         "Bot error:",
@@ -484,12 +570,16 @@ def main():
     application = (
         Application.builder()
         .token(BOT_TOKEN)
-        .post_init(restore_quizzes)
+        .post_init(post_init)
         .build()
     )
 
     # features must be registered first (menu and /start)
     features.setup(application)
+
+    application.add_handler(
+        ChatMemberHandler(bot_added, ChatMemberHandler.MY_CHAT_MEMBER)
+    )
 
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("quiz", quiz))
@@ -507,7 +597,10 @@ def main():
     application.add_error_handler(error_handler)
 
     print("QUIZORA BOT STARTING...")
-    application.run_polling()
+    application.run_polling(
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
