@@ -13,7 +13,9 @@ from questions import QUESTIONS_ML, QUESTIONS_EN
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 BONUS = 20
 
-db = sqlite3.connect("features.db")
+FEATURES_DB_PATH = __import__("pathlib").Path(__file__).resolve().parent / "features.db"
+db = sqlite3.connect(FEATURES_DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT,
   points INTEGER DEFAULT 0, bonus_day TEXT, play_day TEXT,
@@ -21,18 +23,14 @@ CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT,
 CREATE TABLE IF NOT EXISTS history(n INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER, question TEXT, correct INTEGER, day TEXT);
 """)
+db.commit()
 
 CATEGORIES = {
-    "all": "🎲 Mixed",
-    "capital": "🏛 Capitals",
-    "city": "🏙 Cities",
-    "country": "🌍 Countries & GK",
-    "element": "⚗️ Chemistry",
-    "area": "📐 Area",
+    "all": "🎲 Mixed", "capital": "🏛 Capitals", "city": "🏙 Cities",
+    "country": "🌍 Countries & GK", "element": "⚗️ Chemistry", "area": "📐 Area",
 }
 KEYWORDS = {
-    "capital": ("തലസ്ഥാന", "capital"),
-    "city": ("നഗരം", "city of"),
+    "capital": ("തലസ്ഥാന", "capital"), "city": ("നഗരം", "city of"),
     "element": ("മൂലക", "അറ്റോമിക", "element", "atomic", "chemical"),
     "area": ("വിസ്തീർണ്ണ", "by area"),
 }
@@ -58,15 +56,13 @@ def today(offset=0):
 def player(user):
     with db:
         db.execute("INSERT OR IGNORE INTO players(id) VALUES(?)", (user.id,))
-        db.execute("UPDATE players SET name=? WHERE id=?",
-                   (user.first_name or "Player", user.id))
-    row = db.execute("SELECT points, bonus_day, play_day, streak, notify "
-                     "FROM players WHERE id=?", (user.id,)).fetchone()
+        db.execute("UPDATE players SET name=? WHERE id=?", (user.first_name or "Player", user.id))
+    row = db.execute("SELECT points, bonus_day, play_day, streak, notify FROM players WHERE id=?",
+                     (user.id,)).fetchone()
     return dict(zip(("points", "bonus_day", "play_day", "streak", "notify"), row))
 
 
 def record_answer(query, result):
-    """Call this from answer_question in main.py."""
     if result not in ("correct", "wrong"):
         return
     user = query.from_user
@@ -99,13 +95,14 @@ BACK = Markup([[Btn("⬅️ Menu", callback_data="m:home")]])
 
 
 async def send_quiz(context, chat_id, category):
-    question, options, correct = random.choice(POOLS[category])
+    pool = POOLS.get(category) or POOLS["all"]
+    if not pool:
+        return
+    question, options, correct = random.choice(pool)
     qid = database.save_question(chat_id, question, correct)
     rows = [[Btn(o, callback_data=f"answer:{qid}:{i}")] for i, o in enumerate(options)]
-    rows.append([Btn("➡️ Next", callback_data=f"m:play:{category}"),
-                 Btn("⬅️ Menu", callback_data="m:home")])
-    await context.bot.send_message(
-        chat_id, f"🧠 QUIZORA GK QUIZ\n\n❓ {question}", reply_markup=Markup(rows))
+    rows.append([Btn("➡️ Next", callback_data=f"m:play:{category}"), Btn("⬅️ Menu", callback_data="m:home")])
+    await context.bot.send_message(chat_id, f"🧠 QUIZORA GK QUIZ\n\n❓ {question}", reply_markup=Markup(rows))
 
 
 async def start(update, context):
@@ -114,26 +111,39 @@ async def start(update, context):
     if chat.type in ("group", "supergroup"):
         database.register_group_for_broadcast(chat.id, chat.title or "Telegram Group")
     p = player(user)
-
     arg = context.args[0] if context.args else ""
+
+    # Deep-link claim: the group button opens this private chat with start=claim50.
+    if arg == "claim50":
+        if database.claim_bonus(user.id):
+            with db:
+                db.execute("UPDATE players SET points=points+50 WHERE id=?", (user.id,))
+            await update.message.reply_text(
+                "🎉 അഭിനന്ദനങ്ങൾ!\n\n🎁 50 Bonus Points നിങ്ങളുടെ അക്കൗണ്ടിൽ ചേർത്തു.\n"
+                "ഇനി ഈ Bonus വീണ്ടും Claim ചെയ്യാൻ കഴിയില്ല.",
+                reply_markup=main_menu())
+        else:
+            await update.message.reply_text(
+                "🎁 ഈ 50 Bonus Points നിങ്ങൾ മുമ്പ് Claim ചെയ്തിട്ടുണ്ട്!",
+                reply_markup=main_menu())
+        return
+
     if arg.startswith("ch_") and arg[3:].isdigit() and int(arg[3:]) != user.id:
         rival = db.execute("SELECT id, name, points FROM players WHERE id=?",
                            (int(arg[3:]),)).fetchone()
         if rival:
             await update.message.reply_text(
-                f"🎯 {rival[1]} നിങ്ങളെ challenge ചെയ്തു!\n\n"
-                f"{rival[1]}: {rival[2]} points\nനിങ്ങൾ: {p['points']} points")
+                f"🎯 {rival['name']} നിങ്ങളെ challenge ചെയ്തു!\n\n"
+                f"{rival['name']}: {rival['points']} points\nനിങ്ങൾ: {p['points']} points")
             try:
-                await context.bot.send_message(
-                    rival[0], f"🎯 {user.first_name} നിങ്ങളുടെ challenge സ്വീകരിച്ചു!")
+                await context.bot.send_message(rival["id"], f"🎯 {user.first_name} നിങ്ങളുടെ challenge സ്വീകരിച്ചു!")
             except TelegramError:
                 pass
 
     await update.message.reply_text(
         "🧠 QUIZORA GK QUIZ\n\nഒരു option തിരഞ്ഞെടുക്കൂ 👇",
         reply_markup=Markup(list(main_menu().inline_keyboard) + [
-            [Btn("➕ Add me to your group",
-                 url=f"https://t.me/{context.bot.username}?startgroup=true")],
+            [Btn("➕ Add me to your group", url=f"https://t.me/{context.bot.username}?startgroup=true")],
             [Btn("📢 Channel Updates", url="https://t.me/quizoraupdates")],
         ]))
 
@@ -147,31 +157,28 @@ async def menu(update, context):
     markup = BACK
 
     if action == "play":
-        await send_quiz(context, chat_id, extra[0])
+        await send_quiz(context, chat_id, extra[0] if extra else "all")
         return
     if action == "home":
         text, markup = "ഒരു option തിരഞ്ഞെടുക്കൂ 👇", main_menu()
     elif action == "cats":
         text = "📚 വിഷയം തിരഞ്ഞെടുക്കൂ"
-        markup = Markup([[Btn(n, callback_data=f"m:play:{k}")] for k, n in CATEGORIES.items()]
-                        + list(BACK.inline_keyboard))
+        markup = Markup([[Btn(n, callback_data=f"m:play:{k}")] for k, n in CATEGORIES.items()] + list(BACK.inline_keyboard))
     elif action == "board":
-        rows = db.execute("SELECT name, points FROM players WHERE points>0 "
-                          "ORDER BY points DESC LIMIT 10").fetchall()
+        rows = db.execute("SELECT name, points FROM players ORDER BY points DESC LIMIT 10").fetchall()
         text = "🏆 TOP PLAYERS\n\n" + ("\n".join(
-            f"{i}. {html.escape(n)} — {pts}" for i, (n, pts) in enumerate(rows, 1))
-            or "ഇതുവരെ ആരുമില്ല!")
+            f"{i}. {html.escape(n or 'Player')} — {pts}" for i, (n, pts) in enumerate(rows, 1)) or "ഇതുവരെ ആരുമില്ല!")
     elif action in ("profile", "points"):
-        total, right = db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(correct),0) FROM history WHERE user_id=?",
-            (user.id,)).fetchone()
-        rank = 1 + db.execute("SELECT COUNT(*) FROM players WHERE points>?",
-                              (p["points"],)).fetchone()[0]
+        total, right = db.execute("SELECT COUNT(*), COALESCE(SUM(correct),0) FROM history WHERE user_id=?",
+                                  (user.id,)).fetchone()
+        bonus = 50 if database.has_claimed_bonus(user.id) else 0
+        shown_points = p["points"]  # includes the 50 bonus credited to this feature profile
+        rank = 1 + db.execute("SELECT COUNT(*) FROM players WHERE points>?", (shown_points,)).fetchone()[0]
         if action == "points":
-            text = f"💰 നിങ്ങളുടെ Points: {p['points']}"
+            text = f"💰 നിങ്ങളുടെ Points: {shown_points}"
         else:
-            text = (f"👤 {html.escape(user.first_name)}\n\n💰 Points: {p['points']}\n"
-                    f"🏅 Rank: {rank}\n📝 Answered: {total}\n✅ Correct: {right}")
+            text = (f"👤 {html.escape(user.first_name or 'Player')}\n\n💰 Points: {shown_points}\n"
+                    f"🎁 Claimed Bonus: {bonus}\n🏅 Rank: {rank}\n📝 Answered: {total}\n✅ Correct: {right}")
     elif action == "bonus":
         if p["bonus_day"] == today():
             text = "🎁 ഇന്നത്തെ bonus കിട്ടിക്കഴിഞ്ഞു. നാളെ വരൂ!"
@@ -184,11 +191,10 @@ async def menu(update, context):
         alive = p["play_day"] in (today(), today(-1))
         text = f"🔥 Daily Streak: {p['streak'] if alive else 0} ദിവസം"
     elif action == "history":
-        rows = db.execute("SELECT question, correct FROM history WHERE user_id=? "
-                          "ORDER BY n DESC LIMIT 10", (user.id,)).fetchall()
+        rows = db.execute("SELECT question, correct FROM history WHERE user_id=? ORDER BY n DESC LIMIT 10",
+                          (user.id,)).fetchall()
         text = "📊 അവസാന 10 ഉത്തരങ്ങൾ\n\n" + ("\n".join(
-            f"{'✅' if ok else '❌'} {html.escape(q[:80])}" for q, ok in rows)
-            or "ഇതുവരെ ഒന്നുമില്ല.")
+            f"{'✅' if ok else '❌'} {html.escape(q[:80])}" for q, ok in rows) or "ഇതുവരെ ഒന്നുമില്ല.")
     elif action == "challenge":
         link = f"https://t.me/{context.bot.username}?start=ch_{user.id}"
         text = f"🎯 ഈ link friend-ന് അയക്കൂ:\n\n{link}"
@@ -196,25 +202,22 @@ async def menu(update, context):
         value = 0 if p["notify"] else 1
         with db:
             db.execute("UPDATE players SET notify=? WHERE id=?", (value, user.id))
-        text = ("🔔 Notifications ON. ദിവസവും രാവിലെ 9-ന് അറിയിക്കാം."
-                if value else "🔕 Notifications OFF.")
+        text = "🔔 Notifications ON. ദിവസവും രാവിലെ 9-ന് അറിയിക്കാം." if value else "🔕 Notifications OFF."
     else:
         return
-
     await context.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
 async def daily_reminder(context):
-    for (user_id,) in db.execute("SELECT id FROM players WHERE notify=1").fetchall():
+    ids = db.execute("SELECT id FROM players WHERE notify=1").fetchall()
+    for (user_id,) in ids:
         try:
-            await context.bot.send_message(
-                user_id, "🔔 ഇന്നത്തെ quiz തയ്യാർ!", reply_markup=main_menu())
+            await context.bot.send_message(user_id, "🔔 ഇന്നത്തെ quiz തയ്യാർ!", reply_markup=main_menu())
         except TelegramError:
             pass
 
 
 def setup(application):
-    """Call BEFORE the other add_handler lines in main.py."""
     application.add_handler(CommandHandler(["start", "menu"], start))
     application.add_handler(CallbackQueryHandler(menu, pattern="^m:"))
     application.job_queue.run_daily(daily_reminder, time=dt.time(9, 0, tzinfo=IST))
