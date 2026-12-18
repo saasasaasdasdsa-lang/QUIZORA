@@ -1,13 +1,24 @@
 import asyncio
+import hashlib
 import html
 import io
+import json
 import logging
 import os
+import random
+import re
 import sqlite3
+import tempfile
 import time
+import urllib.parse
+import urllib.request
+from io import BytesIO
 from typing import Optional
 
+import imageio.v2 as imageio
+import numpy as np
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont, ImageOps, features as pil_features
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -28,8 +39,6 @@ from telegram.ext import (
 
 import database
 import features
-import gk_engine
-import video_gen
 from questions import QUESTIONS_EN, QUESTIONS_ML
 
 load_dotenv()
@@ -37,9 +46,14 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 CHANNEL_URL = "https://t.me/quizoraupdates"
 
+# True ആക്കിയാൽ Group-ൽ ഉത്തരം നൽകാൻ ആദ്യം Bot DM-ൽ /start അടിച്ചിരിക്കണം
 REQUIRE_DM_START = True
 
-QUIZ_INTERVAL_SECONDS = 1800
+# "mixed" = Live Auto-Generated GK + Malayalam/English local GK (Non-repeating)
+# "auto_en" = Pure Live Auto-Generated English GK
+GK_MODE = "mixed"
+
+QUIZ_INTERVAL_SECONDS = 1800  # 30 minutes
 WELCOME_BONUS_POINTS = 50
 DAILY_BONUS_POINTS = 25
 CORRECT_POINTS = 10
@@ -85,6 +99,609 @@ AVATAR_CACHE: dict[int, tuple[float, Optional[bytes]]] = {}
 VIDEO_SEMAPHORE = asyncio.Semaphore(2)
 
 
+# ===========================================================================
+# 1. AUTO-GENERATED NON-REPEATING GK ENGINE
+# ===========================================================================
+_OPENTDB_TOKEN: Optional[str] = None
+_LIVE_POOL: list[tuple[str, list[str], int, str]] = []
+
+_COUNTRY_CAPITALS = [
+    ("India", "New Delhi"), ("Japan", "Tokyo"), ("France", "Paris"), ("Germany", "Berlin"),
+    ("Australia", "Canberra"), ("Canada", "Ottawa"), ("Brazil", "Brasilia"), ("Egypt", "Cairo"),
+    ("Italy", "Rome"), ("Spain", "Madrid"), ("South Korea", "Seoul"), ("China", "Beijing"),
+    ("Thailand", "Bangkok"), ("Indonesia", "Jakarta"), ("Turkey", "Ankara"), ("Norway", "Oslo"),
+    ("Sweden", "Stockholm"), ("Switzerland", "Bern"), ("Argentina", "Buenos Aires"), ("Kenya", "Nairobi"),
+    ("Nepal", "Kathmandu"), ("Sri Lanka", "Sri Jayawardenepura Kotte"), ("Bangladesh", "Dhaka"),
+    ("United Arab Emirates", "Abu Dhabi"), ("Saudi Arabia", "Riyadh"), ("Portugal", "Lisbon"),
+    ("Greece", "Athens"), ("Austria", "Vienna"), ("Poland", "Warsaw"), ("New Zealand", "Wellington"),
+]
+
+_INDIAN_STATES_CAPITALS = [
+    ("Kerala", "Thiruvananthapuram"), ("Tamil Nadu", "Chennai"), ("Karnataka", "Bengaluru"),
+    ("Maharashtra", "Mumbai"), ("Gujarat", "Gandhinagar"), ("Rajasthan", "Jaipur"),
+    ("Punjab", "Chandigarh"), ("West Bengal", "Kolkata"), ("Bihar", "Patna"),
+    ("Assam", "Dispur"), ("Odisha", "Bhubaneswar"), ("Telangana", "Hyderabad"),
+    ("Goa", "Panaji"), ("Himachal Pradesh", "Shimla"), ("Uttarakhand", "Dehradun"),
+    ("Madhya Pradesh", "Bhopal"), ("Uttar Pradesh", "Lucknow"), ("Jharkhand", "Ranchi"),
+]
+
+_ELEMENTS = [
+    ("Gold", "Au"), ("Silver", "Ag"), ("Iron", "Fe"), ("Sodium", "Na"),
+    ("Potassium", "K"), ("Oxygen", "O"), ("Hydrogen", "H"), ("Carbon", "C"),
+    ("Nitrogen", "N"), ("Copper", "Cu"), ("Mercury", "Hg"), ("Lead", "Pb"),
+    ("Calcium", "Ca"), ("Helium", "He"), ("Neon", "Ne"), ("Platinum", "Pt"),
+]
+
+_INVENTORS = [
+    ("Telephone", "Alexander Graham Bell"), ("Light Bulb", "Thomas Edison"),
+    ("Airplane", "Wright Brothers"), ("World Wide Web", "Tim Berners-Lee"),
+    ("Printing Press", "Johannes Gutenberg"), ("Penicillin", "Alexander Fleming"),
+    ("Radio", "Guglielmo Marconi"), ("Television", "John Logie Baird"),
+    ("Steam Engine", "James Watt"), ("Computer", "Charles Babbage"),
+    ("Dynamite", "Alfred Nobel"), ("X-Ray", "Wilhelm Roentgen"),
+]
+
+_CURRENCIES = [
+    ("Japan", "Yen"), ("United Kingdom", "Pound Sterling"), ("Russia", "Ruble"),
+    ("China", "Yuan / Renminbi"), ("South Korea", "Won"), ("Thailand", "Baht"),
+    ("United Arab Emirates", "Dirham"), ("Saudi Arabia", "Riyal"), ("Switzerland", "Swiss Franc"),
+    ("Bangladesh", "Taka"), ("Malaysia", "Ringgit"), ("Singapore", "Singapore Dollar"),
+]
+
+
+def _q_hash(question_text: str) -> str:
+    norm = " ".join(question_text.lower().split())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+
+
+def _gk_is_asked(scope_key: str, q_hash: str) -> bool:
+    with sqlite3.connect(EXTRAS_DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM asked_questions WHERE scope_key = ? AND q_hash = ?",
+            (scope_key, q_hash),
+        ).fetchone()
+        return row is not None
+
+
+def _gk_mark_asked(scope_key: str, q_hash: str) -> None:
+    with sqlite3.connect(EXTRAS_DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO asked_questions (scope_key, q_hash, asked_ts) VALUES (?, ?, ?)",
+            (scope_key, q_hash, int(time.time())),
+        )
+        conn.commit()
+
+
+def _gk_clear_scope(scope_key: str) -> None:
+    with sqlite3.connect(EXTRAS_DB_PATH) as conn:
+        conn.execute("DELETE FROM asked_questions WHERE scope_key = ?", (scope_key,))
+        conn.commit()
+
+
+def _http_get_json(url: str, timeout: float = 5.0):
+    req = urllib.request.Request(url, headers={"User-Agent": "QuizoraGKBot/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_opentdb_batch() -> list[tuple[str, list[str], int, str]]:
+    global _OPENTDB_TOKEN
+    out: list[tuple[str, list[str], int, str]] = []
+    try:
+        if _OPENTDB_TOKEN is None:
+            tok_data = _http_get_json("https://opentdb.com/api_token.php?command=request")
+            if isinstance(tok_data, dict) and tok_data.get("response_code") == 0:
+                _OPENTDB_TOKEN = tok_data.get("token")
+
+        cat = random.choice([9, 17, 18, 22, 23])
+        url = f"https://opentdb.com/api.php?amount=25&category={cat}&type=multiple&encode=url3986"
+        if _OPENTDB_TOKEN:
+            url += f"&token={_OPENTDB_TOKEN}"
+
+        data = _http_get_json(url)
+        if not isinstance(data, dict):
+            return out
+
+        if data.get("response_code") in (3, 4):
+            _OPENTDB_TOKEN = None
+            return out
+
+        for item in data.get("results", []):
+            q = urllib.parse.unquote(item["question"]).strip()
+            ans = urllib.parse.unquote(item["correct_answer"]).strip()
+            wrongs = [urllib.parse.unquote(w).strip() for w in item["incorrect_answers"]]
+            opts = [ans] + wrongs[:3]
+            if len(opts) != 4:
+                continue
+            random.shuffle(opts)
+            out.append((q, opts, opts.index(ans), "EN"))
+    except Exception as exc:
+        logger.debug("OpenTDB fetch skipped: %s", exc)
+    return out
+
+
+def _fetch_trivia_api_batch() -> list[tuple[str, list[str], int, str]]:
+    out: list[tuple[str, list[str], int, str]] = []
+    try:
+        url = (
+            "https://the-trivia-api.com/v2/questions"
+            "?limit=20&categories=general_knowledge,geography,history,science"
+        )
+        data = _http_get_json(url)
+        if not isinstance(data, list):
+            return out
+        for item in data:
+            q_obj = item.get("question") or {}
+            q = str(q_obj.get("text", "")).strip()
+            ans = str(item.get("correctAnswer", "")).strip()
+            wrongs = [str(w).strip() for w in item.get("incorrectAnswers", [])]
+            if not q or not ans or len(wrongs) < 3:
+                continue
+            opts = [ans] + wrongs[:3]
+            random.shuffle(opts)
+            out.append((q, opts, opts.index(ans), "EN"))
+    except Exception as exc:
+        logger.debug("Trivia API fetch skipped: %s", exc)
+    return out
+
+
+def _generate_procedural_gk(count: int = 25) -> list[tuple[str, list[str], int, str]]:
+    generated: list[tuple[str, list[str], int, str]] = []
+    templates = ["cap", "ind", "elem", "inv", "cur"]
+    for _ in range(count):
+        kind = random.choice(templates)
+        if kind == "cap":
+            country, cap = random.choice(_COUNTRY_CAPITALS)
+            pool = [c for _, c in _COUNTRY_CAPITALS if c != cap]
+            opts = [cap] + random.sample(pool, 3)
+            q = f"What is the capital city of {country}?"
+        elif kind == "ind":
+            state, cap = random.choice(_INDIAN_STATES_CAPITALS)
+            pool = [c for _, c in _INDIAN_STATES_CAPITALS if c != cap]
+            opts = [cap] + random.sample(pool, 3)
+            q = f"Which city is the capital of {state}?"
+        elif kind == "elem":
+            elem, sym = random.choice(_ELEMENTS)
+            pool = [s for _, s in _ELEMENTS if s != sym]
+            opts = [sym] + random.sample(pool, 3)
+            q = f"What is the chemical symbol for {elem}?"
+        elif kind == "inv":
+            inv, person = random.choice(_INVENTORS)
+            pool = [p for _, p in _INVENTORS if p != person]
+            opts = [person] + random.sample(pool, 3)
+            q = f"Who is credited with inventing the {inv}?"
+        else:
+            country, cur = random.choice(_CURRENCIES)
+            pool = [c for _, c in _CURRENCIES if c != cur]
+            opts = [cur] + random.sample(pool, 3)
+            q = f"What is the official currency of {country}?"
+
+        ans = opts[0]
+        random.shuffle(opts)
+        generated.append((q, opts, opts.index(ans), "EN"))
+    return generated
+
+
+def _refill_live_pool() -> None:
+    batch = _fetch_opentdb_batch()
+    if len(batch) < 8:
+        batch.extend(_fetch_trivia_api_batch())
+    if not batch:
+        batch.extend(_generate_procedural_gk(25))
+    random.shuffle(batch)
+    _LIVE_POOL.extend(batch)
+
+
+def get_next_unique_question(scope_key: str) -> tuple[str, list[str], int, str]:
+    if len(_LIVE_POOL) < 6:
+        _refill_live_pool()
+
+    candidates: list[tuple[str, list[str], int, str]] = []
+    prefer_live = (GK_MODE == "auto_en") or (random.random() < 0.65)
+    if prefer_live and _LIVE_POOL:
+        for _ in range(min(15, len(_LIVE_POOL))):
+            candidates.append(_LIVE_POOL.pop(0))
+
+    if GK_MODE != "auto_en":
+        local_ml = [(q, opts, corr, "ML") for q, opts, corr in ALL_ML_QUESTIONS]
+        local_en = [(q, opts, corr, "EN") for q, opts, corr in ALL_EN_QUESTIONS]
+        random.shuffle(local_ml)
+        random.shuffle(local_en)
+        candidates.extend(local_ml[:20])
+        candidates.extend(local_en[:20])
+
+    while _LIVE_POOL and len(candidates) < 60:
+        candidates.append(_LIVE_POOL.pop(0))
+
+    for q, opts, corr, lang in candidates:
+        qh = _q_hash(q)
+        if not _gk_is_asked(scope_key, qh):
+            _gk_mark_asked(scope_key, qh)
+            return q, opts, corr, lang
+
+    fresh = _fetch_opentdb_batch() or _fetch_trivia_api_batch() or _generate_procedural_gk(40)
+    for q, opts, corr, lang in fresh:
+        qh = _q_hash(q)
+        if not _gk_is_asked(scope_key, qh):
+            _gk_mark_asked(scope_key, qh)
+            return q, opts, corr, lang
+
+    _gk_clear_scope(scope_key)
+    q, opts, corr, lang = fresh[0]
+    _gk_mark_asked(scope_key, _q_hash(q))
+    return q, opts, corr, lang
+
+
+# ===========================================================================
+# 2. ANIMATED MP4 VIDEO GENERATOR (QUESTIONS + DP/ID/POINTS REPLIES)
+# ===========================================================================
+VID_W = 720
+VID_H = 448
+FPS_QUESTION = 12
+FRAMES_QUESTION = 28
+FPS_RESULT = 14
+FRAMES_RESULT = 32
+
+HAS_RAQM = False
+try:
+    HAS_RAQM = bool(pil_features.check("raqm"))
+except Exception:
+    HAS_RAQM = False
+
+LATIN_BOLD_PATHS = [
+    r"C:\Windows\Fonts\segoeuib.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+]
+
+LATIN_REG_PATHS = [
+    r"C:\Windows\Fonts\segoeui.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+]
+
+UNICODE_BOLD_PATHS = [
+    r"C:\Windows\Fonts\NirmalaB.ttf",
+    r"C:\Windows\Fonts\Nirmala.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf",
+] + LATIN_BOLD_PATHS
+
+UNICODE_REG_PATHS = [
+    r"C:\Windows\Fonts\Nirmala.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf",
+] + LATIN_REG_PATHS
+
+
+def _find_font(paths: list[str], size: int):
+    for path in paths:
+        if os.path.exists(path):
+            try:
+                if HAS_RAQM:
+                    return ImageFont.truetype(path, size=size, layout_engine=ImageFont.Layout.RAQM)
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                try:
+                    return ImageFont.truetype(path, size=size)
+                except Exception:
+                    continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
+
+
+def _get_font(size: int, bold: bool = True, unicode_needed: bool = False):
+    if unicode_needed:
+        return _find_font(UNICODE_BOLD_PATHS if bold else UNICODE_REG_PATHS, size)
+    return _find_font(LATIN_BOLD_PATHS if bold else LATIN_REG_PATHS, size)
+
+
+def _pil_clean(text: str) -> str:
+    cleaned = []
+    for ch in str(text):
+        code = ord(ch)
+        if (
+            32 <= code <= 126
+            or 0x0D00 <= code <= 0x0D7F
+            or ch in ("•", "—", "–", "’", "‘", "“", "”", "₹", "°")
+        ):
+            cleaned.append(ch)
+    out = re.sub(r"\s+", " ", "".join(cleaned)).strip()
+    return out or "QUIZORA"
+
+
+def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, max_lines: int) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    current = ""
+    for w in words:
+        test = f"{current} {w}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+                current = w
+            else:
+                lines.append(w)
+                current = ""
+            if len(lines) >= max_lines:
+                break
+    if current and len(lines) < max_lines:
+        lines.append(current)
+
+    if len(lines) == max_lines and len(" ".join(words)) > len(" ".join(lines)):
+        last = lines[-1]
+        while len(last) > 3:
+            bbox = draw.textbbox((0, 0), last + "...", font=font)
+            if (bbox[2] - bbox[0]) <= max_width:
+                break
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "..."
+    return lines
+
+
+def _make_gradient_bg(top_rgb: tuple[int, int, int], bot_rgb: tuple[int, int, int]) -> Image.Image:
+    y = np.linspace(0.0, 1.0, VID_H)[:, None]
+    r = (top_rgb[0] * (1 - y) + bot_rgb[0] * y).astype(np.uint8)
+    g = (top_rgb[1] * (1 - y) + bot_rgb[1] * y).astype(np.uint8)
+    b = (top_rgb[2] * (1 - y) + bot_rgb[2] * y).astype(np.uint8)
+    arr = np.repeat(np.stack([r, g, b], axis=2), VID_W, axis=1)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def _prepare_circular_avatar(
+    avatar_bytes: Optional[bytes],
+    name: str,
+    size: int,
+    ring_color: tuple[int, int, int],
+) -> Image.Image:
+    canvas = Image.new("RGBA", (size + 14, size + 14), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.ellipse((2, 2, size + 11, size + 11), fill=ring_color + (255,))
+    draw.ellipse((5, 5, size + 8, size + 8), fill=(15, 23, 42, 255))
+
+    avatar_img = None
+    if avatar_bytes:
+        try:
+            raw = Image.open(BytesIO(avatar_bytes)).convert("RGB")
+            avatar_img = ImageOps.fit(raw, (size, size), method=Image.Resampling.LANCZOS)
+        except Exception:
+            avatar_img = None
+
+    if avatar_img is None:
+        avatar_img = Image.new("RGB", (size, size), (37, 99, 235))
+        adraw = ImageDraw.Draw(avatar_img)
+        initial = (_pil_clean(name)[:1] or "Q").upper()
+        fnt = _get_font(size // 2, bold=True)
+        bbox = adraw.textbbox((0, 0), initial, font=fnt)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        adraw.text(((size - tw) // 2, (size - th) // 2 - 6), initial, font=fnt, fill=(255, 255, 255))
+
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    canvas.paste(avatar_img.convert("RGBA"), (7, 7), mask)
+    return canvas
+
+
+def _encode_frames_to_mp4(frames: list[Image.Image], fps: int) -> bytes:
+    tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+    tmp_path = tmp.name
+    tmp.close()
+    try:
+        writer = imageio.get_writer(
+            tmp_path,
+            fps=fps,
+            codec="libx264",
+            pixelformat="yuv420p",
+            macro_block_size=16,
+            ffmpeg_params=["-preset", "ultrafast", "-crf", "23", "-movflags", "+faststart"],
+        )
+        try:
+            for im in frames:
+                writer.append_data(np.asarray(im.convert("RGB")))
+        finally:
+            writer.close()
+
+        with open(tmp_path, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def make_question_video(
+    q_number: int,
+    question: str,
+    options: list[str],
+    lang_label: str = "GK QUIZ",
+    points: int = 10,
+) -> bytes:
+    clean_q = _pil_clean(question)
+    clean_opts = [_pil_clean(opt) for opt in options]
+    unicode_q = _has_non_ascii(clean_q) or any(_has_non_ascii(o) for o in clean_opts)
+
+    base = _make_gradient_bg((12, 20, 46), (17, 37, 78)).convert("RGBA")
+    overlay = Image.new("RGBA", (VID_W, VID_H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    od.rounded_rectangle((18, 16, VID_W - 18, VID_H - 16), radius=20, fill=(17, 26, 54, 235), outline=(56, 189, 248, 220), width=3)
+
+    od.rounded_rectangle((36, 30, 270, 68), radius=12, fill=(14, 165, 233, 255))
+    od.text((52, 37), "QUIZORA GK QUIZ", font=_get_font(20, bold=True), fill=(255, 255, 255, 255))
+
+    od.rounded_rectangle((284, 30, 470, 68), radius=12, fill=(30, 41, 59, 255), outline=(99, 102, 241, 200), width=2)
+    od.text((302, 37), f"Q#{q_number}  |  {_pil_clean(lang_label)}", font=_get_font(18, bold=True), fill=(186, 230, 253, 255))
+
+    od.rounded_rectangle((484, 30, VID_W - 36, 68), radius=12, fill=(22, 163, 74, 245))
+    od.text((512, 37), f"+{points} POINTS", font=_get_font(19, bold=True), fill=(255, 255, 255, 255))
+
+    od.rounded_rectangle((36, 82, VID_W - 36, 212), radius=16, fill=(26, 39, 77, 255), outline=(71, 85, 105, 200), width=2)
+    q_font = _get_font(24 if len(clean_q) <= 85 else 21, bold=True, unicode_needed=unicode_q)
+    q_lines = _wrap_lines(od, clean_q, q_font, VID_W - 108, max_lines=3)
+    y_q = 96 if len(q_lines) >= 3 else (112 if len(q_lines) == 2 else 128)
+    for line in q_lines:
+        od.text((54, y_q), line, font=q_font, fill=(248, 250, 252, 255))
+        y_q += 34
+
+    opt_colors = [(37, 99, 235), (16, 185, 129), (239, 68, 68), (139, 92, 246)]
+    letters = ["A", "B", "C", "D"]
+    opt_font = _get_font(19, bold=True, unicode_needed=unicode_q)
+    box_w, box_h = 316, 66
+    coords = [(36, 226), (368, 226), (36, 304), (368, 304)]
+    for idx in range(min(4, len(clean_opts))):
+        bx, by = coords[idx]
+        col = opt_colors[idx]
+        od.rounded_rectangle((bx, by, bx + box_w, by + box_h), radius=14, fill=(30, 41, 74, 245), outline=col + (240,), width=2)
+        od.rounded_rectangle((bx + 10, by + 13, bx + 48, by + 53), radius=10, fill=col + (255,))
+        od.text((bx + 21, by + 19), letters[idx], font=_get_font(20, bold=True), fill=(255, 255, 255, 255))
+        opt_lines = _wrap_lines(od, clean_opts[idx], opt_font, box_w - 70, max_lines=2)
+        oy = by + (10 if len(opt_lines) == 2 else 20)
+        for line in opt_lines:
+            od.text((bx + 58, oy), line, font=opt_font, fill=(241, 245, 249, 255))
+            oy += 22
+
+    od.text((38, 384), "TAP CORRECT OPTION BUTTON BELOW!", font=_get_font(16, bold=True), fill=(148, 163, 184, 255))
+    od.text((495, 384), "AUTO GK • NON-REPEAT", font=_get_font(16, bold=True), fill=(56, 189, 248, 255))
+
+    static_card = Image.alpha_composite(base, overlay)
+
+    frames: list[Image.Image] = []
+    for f in range(FRAMES_QUESTION):
+        frame = static_card.copy()
+        fd = ImageDraw.Draw(frame)
+        t = f / max(1, FRAMES_QUESTION - 1)
+
+        bar_x1, bar_y1, bar_x2, bar_y2 = 36, 412, VID_W - 36, 424
+        fd.rounded_rectangle((bar_x1, bar_y1, bar_x2, bar_y2), radius=6, fill=(30, 41, 59, 255))
+        fill_w = int((bar_x2 - bar_x1) * (0.20 + 0.80 * t))
+        fd.rounded_rectangle((bar_x1, bar_y1, bar_x1 + fill_w, bar_y2), radius=6, fill=(56, 189, 248, 255))
+
+        pulse = int(160 + 95 * abs(np.sin(t * np.pi * 2)))
+        fd.ellipse((VID_W - 58, 39, VID_W - 44, 53), fill=(34, 197, 94, pulse))
+        frames.append(frame)
+
+    return _encode_frames_to_mp4(frames, FPS_QUESTION)
+
+
+def make_answer_result_video(
+    user_id: int,
+    name: str,
+    avatar_bytes: Optional[bytes],
+    is_correct: bool,
+    earned_pts: int,
+    group_pts: int,
+    total_pts: int,
+    streak: int,
+    rank_title: str,
+) -> bytes:
+    clean_name = _pil_clean(name)[:22]
+    clean_rank = _pil_clean(rank_title)[:22]
+    unicode_name = _has_non_ascii(clean_name)
+
+    if is_correct:
+        bg_top, bg_bot = (6, 46, 36), (11, 78, 56)
+        accent, gold, ring_col = (34, 197, 94), (250, 204, 21), (250, 204, 21)
+        header_text = "CORRECT ANSWER!  CONGRATS!"
+        sub_banner_1 = f"+{earned_pts} POINTS ADDED TO YOUR PROFILE!"
+        sub_banner_2 = "ADUTHA CHODHYAM UDAN READY AAKUM • KEEP PLAYING!"
+    else:
+        bg_top, bg_bot = (58, 14, 24), (86, 20, 32)
+        accent, gold, ring_col = (239, 68, 68), (251, 146, 60), (239, 68, 68)
+        header_text = "WRONG ANSWER!  GOOD LUCK NEXT TIME!"
+        sub_banner_1 = "ADUTHA CHODHYATHINU KATHIRIKKUKA!"
+        sub_banner_2 = "NEXT QUESTION WILL BE READY SOON..."
+
+    base = _make_gradient_bg(bg_top, bg_bot).convert("RGBA")
+    overlay = Image.new("RGBA", (VID_W, VID_H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    od.rounded_rectangle((20, 18, VID_W - 20, VID_H - 18), radius=22, fill=(15, 23, 42, 225), outline=accent + (240,), width=3)
+
+    od.rounded_rectangle((38, 34, VID_W - 38, 84), radius=14, fill=accent + (245,))
+    f_head = _get_font(25, bold=True)
+    hb = od.textbbox((0, 0), header_text, font=f_head)
+    od.text(((VID_W - (hb[2] - hb[0])) // 2, 44), header_text, font=f_head, fill=(255, 255, 255, 255))
+
+    avatar_card = _prepare_circular_avatar(avatar_bytes, clean_name, 148, ring_col)
+    overlay.paste(avatar_card, (44, 108), avatar_card)
+
+    info_x = 224
+    od.text((info_x, 110), clean_name, font=_get_font(30, bold=True, unicode_needed=unicode_name), fill=(248, 250, 252, 255))
+    od.text((info_x, 152), f"USER ID: {user_id}", font=_get_font(20, bold=True), fill=(148, 163, 184, 255))
+
+    od.rounded_rectangle((info_x, 186, info_x + 250, 220), radius=10, fill=(30, 41, 59, 255), outline=gold + (210,), width=2)
+    od.text((info_x + 14, 193), f"RANK: {clean_rank}", font=_get_font(17, bold=True), fill=gold + (255,))
+
+    stat_y1, stat_y2 = 234, 304
+    boxes = [
+        (info_x, info_x + 150, "TOTAL POINTS", f"{total_pts}", gold),
+        (info_x + 162, info_x + 312, "GROUP PTS", f"{group_pts}", (56, 189, 248)),
+        (info_x + 324, VID_W - 42, "STREAK" if is_correct else "STATUS", f"{streak}" if is_correct else "RETRY", accent),
+    ]
+    for x1, x2, lbl, val, val_col in boxes:
+        od.rounded_rectangle((x1, stat_y1, x2, stat_y2), radius=12, fill=(30, 41, 59, 245), outline=(71, 85, 105, 190), width=2)
+        od.text((x1 + 12, stat_y1 + 8), lbl, font=_get_font(13, bold=True), fill=(148, 163, 184, 255))
+        od.text((x1 + 12, stat_y1 + 30), val, font=_get_font(26, bold=True), fill=val_col + (255,))
+
+    od.rounded_rectangle((38, 322, VID_W - 38, 404), radius=14, fill=(30, 41, 59, 240), outline=gold + (220,), width=2)
+    f_b1 = _get_font(21, bold=True)
+    f_b2 = _get_font(16, bold=True)
+    b1 = od.textbbox((0, 0), sub_banner_1, font=f_b1)
+    b2 = od.textbbox((0, 0), sub_banner_2, font=f_b2)
+    od.text(((VID_W - (b1[2] - b1[0])) // 2, 332), sub_banner_1, font=f_b1, fill=gold + (255,))
+    od.text(((VID_W - (b2[2] - b2[0])) // 2, 366), sub_banner_2, font=f_b2, fill=(226, 232, 240, 255))
+
+    static_card = Image.alpha_composite(base, overlay)
+
+    rng = np.random.default_rng(user_id % 99999)
+    num_particles = 18
+    px = rng.integers(36, VID_W - 36, size=num_particles)
+    py_start = rng.integers(40, VID_H - 40, size=num_particles)
+    psize = rng.integers(4, 9, size=num_particles)
+
+    frames: list[Image.Image] = []
+    for f in range(FRAMES_RESULT):
+        frame = static_card.copy()
+        fd = ImageDraw.Draw(frame)
+        t = f / max(1, FRAMES_RESULT - 1)
+
+        if is_correct:
+            for i in range(num_particles):
+                cy = int((py_start[i] - f * 8) % VID_H)
+                cx = int(px[i] + 10 * np.sin(t * np.pi * 2 + i))
+                col = gold if i % 2 == 0 else accent
+                fd.ellipse((cx, cy, cx + int(psize[i]), cy + int(psize[i])), fill=col + (190,))
+        else:
+            pulse = int(120 + 135 * abs(np.sin(t * np.pi * 3)))
+            fd.ellipse((52, 50, 68, 66), fill=(255, 255, 255, pulse))
+            fd.ellipse((VID_W - 68, 50, VID_W - 52, 66), fill=(255, 255, 255, pulse))
+
+        bar_w = int((VID_W - 104) * t)
+        fd.rounded_rectangle((52, 392, VID_W - 52, 398), radius=3, fill=(15, 23, 42, 255))
+        if bar_w > 6:
+            fd.rounded_rectangle((52, 392, 52 + bar_w, 398), radius=3, fill=gold + (255,))
+        frames.append(frame)
+
+    return _encode_frames_to_mp4(frames, FPS_RESULT)
+
+
+# ===========================================================================
+# 3. EXTRA SQLITE STORAGE (DM JOIN, STREAKS, DAILY, ASKED HISTORY)
+# ===========================================================================
 def _extras_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(EXTRAS_DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -120,8 +737,17 @@ def init_extras_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS asked_questions (
+                scope_key TEXT NOT NULL,
+                q_hash TEXT NOT NULL,
+                asked_ts INTEGER NOT NULL,
+                PRIMARY KEY (scope_key, q_hash)
+            )
+            """
+        )
         conn.commit()
-    gk_engine.init_gk_tables(EXTRAS_DB_PATH)
 
 
 def extras_ensure_user(user_id: int, username: Optional[str], first_name: Optional[str]) -> None:
@@ -130,10 +756,7 @@ def extras_ensure_user(user_id: int, username: Optional[str], first_name: Option
         row = conn.execute("SELECT user_id FROM user_extras WHERE user_id = ?", (user_id,)).fetchone()
         if row is None:
             conn.execute(
-                """
-                INSERT INTO user_extras (user_id, username, first_name, joined_ts)
-                VALUES (?, ?, ?, ?)
-                """,
+                "INSERT INTO user_extras (user_id, username, first_name, joined_ts) VALUES (?, ?, ?, ?)",
                 (user_id, username, first_name, now),
             )
         else:
@@ -172,20 +795,14 @@ def extras_mark_dm_started(user_id: int, username: Optional[str], first_name: Op
             )
             newly_claimed = True
         else:
-            conn.execute(
-                "UPDATE user_extras SET dm_started = 1 WHERE user_id = ?",
-                (user_id,),
-            )
+            conn.execute("UPDATE user_extras SET dm_started = 1 WHERE user_id = ?", (user_id,))
         conn.commit()
         return newly_claimed
 
 
 def extras_has_dm(user_id: int) -> bool:
     with _extras_conn() as conn:
-        row = conn.execute(
-            "SELECT dm_started FROM user_extras WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
+        row = conn.execute("SELECT dm_started FROM user_extras WHERE user_id = ?", (user_id,)).fetchone()
         return bool(row and row["dm_started"] == 1)
 
 
@@ -236,12 +853,7 @@ def extras_claim_daily(user_id: int, username: Optional[str], first_name: Option
         if elapsed < cooldown:
             return False, cooldown - elapsed
         conn.execute(
-            """
-            UPDATE user_extras
-            SET bonus_points = bonus_points + ?,
-                last_daily_ts = ?
-            WHERE user_id = ?
-            """,
+            "UPDATE user_extras SET bonus_points = bonus_points + ?, last_daily_ts = ? WHERE user_id = ?",
             (DAILY_BONUS_POINTS, now, user_id),
         )
         conn.commit()
@@ -304,6 +916,9 @@ def get_user_points_snapshot(user_id: int, chat_id: Optional[int]) -> dict:
     }
 
 
+# ===========================================================================
+# 4. UI HELPERS & SAFE SENDERS
+# ===========================================================================
 def colored_btn(
     text: str,
     callback_data: Optional[str] = None,
@@ -324,10 +939,7 @@ def strip_button_styles(markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
     rows = []
     for row in markup.inline_keyboard:
         rows.append(
-            [
-                InlineKeyboardButton(text=b.text, url=b.url, callback_data=b.callback_data)
-                for b in row
-            ]
+            [InlineKeyboardButton(text=b.text, url=b.url, callback_data=b.callback_data) for b in row]
         )
     return InlineKeyboardMarkup(rows)
 
@@ -733,6 +1345,9 @@ def build_group_leaderboard_text(chat_id: int, user_id: Optional[int] = None, us
     return "\n".join(lines)
 
 
+# ===========================================================================
+# 5. BOT CORE FLOW & COMMANDS
+# ===========================================================================
 def is_owner(user_id: int) -> bool:
     return OWNER_ID != 0 and user_id == OWNER_ID
 
@@ -763,11 +1378,8 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE, chat_id: Optional[in
             database.clear_last_question_message(chat_id)
 
     question, options, correct, lang = await asyncio.to_thread(
-        gk_engine.get_next_unique_question,
-        EXTRAS_DB_PATH,
+        get_next_unique_question,
         f"chat:{chat_id}",
-        ALL_ML_QUESTIONS,
-        ALL_EN_QUESTIONS,
     )
 
     question_id = database.save_question(chat_id, question, correct)
@@ -794,7 +1406,7 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE, chat_id: Optional[in
     try:
         async with VIDEO_SEMAPHORE:
             video_bytes = await asyncio.to_thread(
-                video_gen.make_question_video,
+                make_question_video,
                 q_number,
                 question,
                 options,
@@ -874,7 +1486,7 @@ async def send_answer_video_reply(
 
     async with VIDEO_SEMAPHORE:
         video_bytes = await asyncio.to_thread(
-            video_gen.make_answer_result_video,
+            make_answer_result_video,
             user_id=user.id,
             name=display_name,
             avatar_bytes=avatar_bytes,
@@ -1263,11 +1875,8 @@ async def send_or_edit_solo_question(query, user, as_video: bool = False) -> Non
     qid = DM_SOLO_COUNTER
 
     question, options, correct, lang = await asyncio.to_thread(
-        gk_engine.get_next_unique_question,
-        EXTRAS_DB_PATH,
+        get_next_unique_question,
         f"user:{user.id}",
-        ALL_ML_QUESTIONS,
-        ALL_EN_QUESTIONS,
     )
 
     DM_SOLO_SESSIONS[qid] = {
@@ -1295,7 +1904,7 @@ async def send_or_edit_solo_question(query, user, as_video: bool = False) -> Non
     if as_video:
         async with VIDEO_SEMAPHORE:
             vbytes = await asyncio.to_thread(
-                video_gen.make_question_video,
+                make_question_video,
                 qid,
                 question,
                 options,
