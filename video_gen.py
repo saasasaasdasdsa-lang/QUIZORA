@@ -1,7 +1,6 @@
 import os
 import re
 import tempfile
-import textwrap
 from io import BytesIO
 from typing import Optional
 
@@ -10,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps, features as pil_features
 
 WIDTH = 720
-HEIGHT = 448  # Divisible by 16 for clean MP4/H264 playback on all Telegram apps
+HEIGHT = 448
 FPS_QUESTION = 12
 FRAMES_QUESTION = 28
 FPS_RESULT = 14
@@ -23,7 +22,7 @@ except Exception:
     HAS_RAQM = False
 
 
-def _find_font(paths: list[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _find_font(paths: list[str], size: int):
     for path in paths:
         if os.path.exists(path):
             try:
@@ -83,13 +82,12 @@ def _get_font(size: int, bold: bool = True, unicode_needed: bool = False):
 
 
 def _pil_clean(text: str) -> str:
-    """Keep Basic Latin + Malayalam + common punctuation so PIL never prints tofu boxes."""
     cleaned = []
     for ch in str(text):
         code = ord(ch)
         if (
             32 <= code <= 126
-            or 0x0D00 <= code <= 0x0D7F  # Malayalam Unicode block
+            or 0x0D00 <= code <= 0x0D7F
             or ch in ("•", "—", "–", "’", "‘", "“", "”", "₹", "°")
         ):
             cleaned.append(ch)
@@ -155,7 +153,6 @@ def _prepare_circular_avatar(
     canvas = Image.new("RGBA", (size + 14, size + 14), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
 
-    # Outer glowing ring
     draw.ellipse((2, 2, size + 11, size + 11), fill=ring_color + (255,))
     draw.ellipse((5, 5, size + 8, size + 8), fill=(15, 23, 42, 255))
 
@@ -228,26 +225,20 @@ def make_question_video(
     unicode_q = _has_non_ascii(clean_q) or any(_has_non_ascii(o) for o in clean_opts)
 
     base = _make_gradient_bg((12, 20, 46), (17, 37, 78)).convert("RGBA")
-
-    # Pre-draw static card layout onto base
     overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # Outer frame & card
     od.rounded_rectangle((18, 16, WIDTH - 18, HEIGHT - 16), radius=20, fill=(17, 26, 54, 235), outline=(56, 189, 248, 220), width=3)
 
-    # Top header pill
     od.rounded_rectangle((36, 30, 270, 68), radius=12, fill=(14, 165, 233, 255))
-    f_badge = _get_font(20, bold=True)
-    od.text((52, 37), "QUIZORA GK QUIZ", font=f_badge, fill=(255, 255, 255, 255))
+    od.text((52, 37), "QUIZORA GK QUIZ", font=_get_font(20, bold=True), fill=(255, 255, 255, 255))
 
     od.rounded_rectangle((284, 30, 470, 68), radius=12, fill=(30, 41, 59, 255), outline=(99, 102, 241, 200), width=2)
-    od.text((302, 37), f"Q#{q_number}  |  { _pil_clean(lang_label) }", font=_get_font(18, bold=True), fill=(186, 230, 253, 255))
+    od.text((302, 37), f"Q#{q_number}  |  {_pil_clean(lang_label)}", font=_get_font(18, bold=True), fill=(186, 230, 253, 255))
 
     od.rounded_rectangle((484, 30, WIDTH - 36, 68), radius=12, fill=(22, 163, 74, 245))
     od.text((512, 37), f"+{points} POINTS", font=_get_font(19, bold=True), fill=(255, 255, 255, 255))
 
-    # Question box
     od.rounded_rectangle((36, 82, WIDTH - 36, 212), radius=16, fill=(26, 39, 77, 255), outline=(71, 85, 105, 200), width=2)
     q_font = _get_font(24 if len(clean_q) <= 85 else 21, bold=True, unicode_needed=unicode_q)
     q_lines = _wrap_lines(od, clean_q, q_font, WIDTH - 108, max_lines=3)
@@ -256,12 +247,11 @@ def make_question_video(
         od.text((54, y_q), line, font=q_font, fill=(248, 250, 252, 255))
         y_q += 34
 
-    # 2x2 Option cards
     opt_colors = [
-        (37, 99, 235),   # A - Blue
-        (16, 185, 129),  # B - Green
-        (239, 68, 68),   # C - Red
-        (139, 92, 246),  # D - Purple
+        (37, 99, 235),
+        (16, 185, 129),
+        (239, 68, 68),
+        (139, 92, 246),
     ]
     letters = ["A", "B", "C", "D"]
     opt_font = _get_font(19, bold=True, unicode_needed=unicode_q)
@@ -285,26 +275,22 @@ def make_question_video(
             od.text((bx + 58, oy), line, font=opt_font, fill=(241, 245, 249, 255))
             oy += 22
 
-    # Footer prompt
     od.text((38, 384), "TAP CORRECT OPTION BUTTON BELOW!", font=_get_font(16, bold=True), fill=(148, 163, 184, 255))
     od.text((495, 384), "AUTO GK • NON-REPEAT", font=_get_font(16, bold=True), fill=(56, 189, 248, 255))
 
     static_card = Image.alpha_composite(base, overlay)
 
-    # Animate shimmer / progress bar across frames
     frames: list[Image.Image] = []
     for f in range(FRAMES_QUESTION):
         frame = static_card.copy()
         fd = ImageDraw.Draw(frame)
 
         t = f / max(1, FRAMES_QUESTION - 1)
-        # Animated bottom progress bar
         bar_x1, bar_y1, bar_x2, bar_y2 = 36, 412, WIDTH - 36, 424
         fd.rounded_rectangle((bar_x1, bar_y1, bar_x2, bar_y2), radius=6, fill=(30, 41, 59, 255))
         fill_w = int((bar_x2 - bar_x1) * (0.20 + 0.80 * t))
         fd.rounded_rectangle((bar_x1, bar_y1, bar_x1 + fill_w, bar_y2), radius=6, fill=(56, 189, 248, 255))
 
-        # Pulsing corner dots
         pulse = int(160 + 95 * abs(np.sin(t * np.pi * 2)))
         fd.ellipse((WIDTH - 58, 39, WIDTH - 44, 53), fill=(34, 197, 94, pulse))
 
@@ -349,21 +335,17 @@ def make_answer_result_video(
     overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # Outer card
     od.rounded_rectangle((20, 18, WIDTH - 20, HEIGHT - 18), radius=22, fill=(15, 23, 42, 225), outline=accent + (240,), width=3)
 
-    # Top status banner
     od.rounded_rectangle((38, 34, WIDTH - 38, 84), radius=14, fill=accent + (245,))
     f_head = _get_font(25, bold=True)
     hb = od.textbbox((0, 0), header_text, font=f_head)
     od.text(((WIDTH - (hb[2] - hb[0])) // 2, 44), header_text, font=f_head, fill=(255, 255, 255, 255))
 
-    # Circular Telegram DP on left
     avatar_size = 148
     avatar_card = _prepare_circular_avatar(avatar_bytes, clean_name, avatar_size, ring_col)
     overlay.paste(avatar_card, (44, 108), avatar_card)
 
-    # User info panel on right of DP
     info_x = 224
     od.text((info_x, 110), clean_name, font=_get_font(30, bold=True, unicode_needed=unicode_name), fill=(248, 250, 252, 255))
     od.text((info_x, 152), f"USER ID: {user_id}", font=_get_font(20, bold=True), fill=(148, 163, 184, 255))
@@ -371,7 +353,6 @@ def make_answer_result_video(
     od.rounded_rectangle((info_x, 186, info_x + 250, 220), radius=10, fill=(30, 41, 59, 255), outline=gold + (210,), width=2)
     od.text((info_x + 14, 193), f"RANK: {clean_rank}", font=_get_font(17, bold=True), fill=gold + (255,))
 
-    # 3 Stat boxes
     stat_y1, stat_y2 = 234, 304
     boxes = [
         (info_x, info_x + 150, "TOTAL POINTS", f"{total_pts}", gold),
@@ -383,7 +364,6 @@ def make_answer_result_video(
         od.text((x1 + 12, stat_y1 + 8), lbl, font=_get_font(13, bold=True), fill=(148, 163, 184, 255))
         od.text((x1 + 12, stat_y1 + 30), val, font=_get_font(26, bold=True), fill=val_col + (255,))
 
-    # Bottom motivational / Next Question notice box
     od.rounded_rectangle((38, 322, WIDTH - 38, 404), radius=14, fill=(30, 41, 59, 240), outline=gold + (220,), width=2)
     f_b1 = _get_font(21, bold=True)
     f_b2 = _get_font(16, bold=True)
@@ -394,7 +374,6 @@ def make_answer_result_video(
 
     static_card = Image.alpha_composite(base, overlay)
 
-    # Animate celebration sparkles / progress bar
     rng = np.random.default_rng(user_id % 99999)
     num_particles = 18
     px = rng.integers(36, WIDTH - 36, size=num_particles)
@@ -408,19 +387,16 @@ def make_answer_result_video(
         t = f / max(1, FRAMES_RESULT - 1)
 
         if is_correct:
-            # Floating golden/green celebration particles
             for i in range(num_particles):
                 cy = int((py_start[i] - f * 8) % HEIGHT)
                 cx = int(px[i] + 10 * np.sin(t * np.pi * 2 + i))
                 col = gold if i % 2 == 0 else accent
                 fd.ellipse((cx, cy, cx + int(psize[i]), cy + int(psize[i])), fill=col + (190,))
         else:
-            # Pulsing corner alert dots + countdown bar
             pulse = int(120 + 135 * abs(np.sin(t * np.pi * 3)))
             fd.ellipse((52, 50, 68, 66), fill=(255, 255, 255, pulse))
             fd.ellipse((WIDTH - 68, 50, WIDTH - 52, 66), fill=(255, 255, 255, pulse))
 
-        # Animated bottom progress bar inside bottom box
         bar_w = int((WIDTH - 104) * t)
         fd.rounded_rectangle((52, 392, WIDTH - 52, 398), radius=3, fill=(15, 23, 42, 255))
         if bar_w > 6:
