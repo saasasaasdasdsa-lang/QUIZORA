@@ -1,11 +1,10 @@
 import asyncio
 import html
+import io
 import logging
 import os
-import random
 import sqlite3
 import time
-from datetime import datetime, timezone
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -29,6 +28,8 @@ from telegram.ext import (
 
 import database
 import features
+import gk_engine
+import video_gen
 from questions import QUESTIONS_EN, QUESTIONS_ML
 
 load_dotenv()
@@ -36,10 +37,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 CHANNEL_URL = "https://t.me/quizoraupdates"
 
-# True ആക്കിയാൽ Group-ൽ ഉത്തരം നൽകാൻ ആദ്യം Bot DM-ൽ /start അടിച്ചിരിക്കണം (ഏറ്റവും കൂടുതൽ DM /start കിട്ടാൻ).
 REQUIRE_DM_START = True
 
-QUIZ_INTERVAL_SECONDS = 1800  # 30 minutes
+QUIZ_INTERVAL_SECONDS = 1800
 WELCOME_BONUS_POINTS = 50
 DAILY_BONUS_POINTS = 25
 CORRECT_POINTS = 10
@@ -70,23 +70,21 @@ BASIC_QUESTIONS = [
     ("ഒരു ആഴ്ചയിൽ എത്ര ദിവസങ്ങളുണ്ട്?", ["5", "6", "7", "8"], 2),
 ]
 
-QUESTIONS = BASIC_QUESTIONS + QUESTIONS_ML + QUESTIONS_EN
-ML_QUESTION_SET = {q[0] for q in (BASIC_QUESTIONS + QUESTIONS_ML)}
+ALL_ML_QUESTIONS = BASIC_QUESTIONS + QUESTIONS_ML
+ALL_EN_QUESTIONS = QUESTIONS_EN
+ML_QUESTION_SET = {q[0] for q in ALL_ML_QUESTIONS}
 
 OPTION_BADGES = ["🔵 A", "🟢 B", "🔴 C", "🟣 D"]
 OPTION_PLAIN_LETTERS = ["A", "B", "C", "D"]
 OPTION_STYLES = ["primary", "success", "danger", "primary"]
 
-# In-memory live tracking for smooth group stats & DM solo quiz
 GROUP_Q_META: dict[int, dict] = {}
 DM_SOLO_SESSIONS: dict[int, dict] = {}
 DM_SOLO_COUNTER = 0
+AVATAR_CACHE: dict[int, tuple[float, Optional[bytes]]] = {}
+VIDEO_SEMAPHORE = asyncio.Semaphore(2)
 
 
-# ---------------------------------------------------------------------------
-# Extra SQLite Storage (DM Join, Streaks, Badges, Daily & Solo Points)
-# Old group leaderboard remains 100% untouched inside database.py!
-# ---------------------------------------------------------------------------
 def _extras_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(EXTRAS_DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -123,6 +121,7 @@ def init_extras_db() -> None:
             """
         )
         conn.commit()
+    gk_engine.init_gk_tables(EXTRAS_DB_PATH)
 
 
 def extras_ensure_user(user_id: int, username: Optional[str], first_name: Optional[str]) -> None:
@@ -151,7 +150,6 @@ def extras_ensure_user(user_id: int, username: Optional[str], first_name: Option
 
 
 def extras_mark_dm_started(user_id: int, username: Optional[str], first_name: Optional[str]) -> bool:
-    """Marks DM started and grants one-time welcome bonus. Returns True if newly claimed."""
     extras_ensure_user(user_id, username, first_name)
     now = int(time.time())
     with _extras_conn() as conn:
@@ -228,7 +226,6 @@ def extras_record_answer(
 
 
 def extras_claim_daily(user_id: int, username: Optional[str], first_name: Optional[str]) -> tuple[bool, int]:
-    """Returns (claimed, remaining_seconds)."""
     extras_ensure_user(user_id, username, first_name)
     now = int(time.time())
     cooldown = 86400
@@ -291,9 +288,22 @@ def extras_dm_stats() -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# UI Helpers (Colored Buttons, Progress Bars, Safe HTML & Fallback Sending)
-# ---------------------------------------------------------------------------
+def get_user_points_snapshot(user_id: int, chat_id: Optional[int]) -> dict:
+    grp_score = database.get_score(chat_id, user_id) if chat_id is not None else None
+    grp_pts = grp_score["points"] if grp_score else 0
+    ex = extras_get_user(user_id)
+    bonus_pts = ex["bonus_points"] if ex else 0
+    solo_pts = ex["solo_points"] if ex else 0
+    total_pts = grp_pts + bonus_pts + solo_pts
+    return {
+        "group_pts": grp_pts,
+        "dm_pts": bonus_pts + solo_pts,
+        "total_pts": total_pts,
+        "streak": ex["current_streak"] if ex else 0,
+        "rank": get_rank_badge(total_pts),
+    }
+
+
 def colored_btn(
     text: str,
     callback_data: Optional[str] = None,
@@ -343,6 +353,41 @@ async def safe_send(bot, chat_id: int, text: str, reply_markup: Optional[InlineK
         raise
 
 
+async def safe_send_video(
+    bot,
+    chat_id: int,
+    video_bytes: bytes,
+    filename: str,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+):
+    cap = caption[:1020]
+    try:
+        bio = io.BytesIO(video_bytes)
+        bio.name = filename
+        return await bot.send_video(
+            chat_id=chat_id,
+            video=bio,
+            caption=cap,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+            supports_streaming=True,
+        )
+    except BadRequest as exc:
+        if "style" in str(exc).lower() and reply_markup is not None:
+            bio = io.BytesIO(video_bytes)
+            bio.name = filename
+            return await bot.send_video(
+                chat_id=chat_id,
+                video=bio,
+                caption=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=strip_button_styles(reply_markup),
+                supports_streaming=True,
+            )
+        raise
+
+
 async def safe_reply(message, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None):
     try:
         return await message.reply_text(
@@ -362,8 +407,47 @@ async def safe_reply(message, text: str, reply_markup: Optional[InlineKeyboardMa
         raise
 
 
-async def safe_edit(message, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None):
+async def safe_reply_video(
+    message,
+    video_bytes: bytes,
+    filename: str,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+):
+    cap = caption[:1020]
     try:
+        bio = io.BytesIO(video_bytes)
+        bio.name = filename
+        return await message.reply_video(
+            video=bio,
+            caption=cap,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+            supports_streaming=True,
+        )
+    except BadRequest as exc:
+        if "style" in str(exc).lower() and reply_markup is not None:
+            bio = io.BytesIO(video_bytes)
+            bio.name = filename
+            return await message.reply_video(
+                video=bio,
+                caption=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=strip_button_styles(reply_markup),
+                supports_streaming=True,
+            )
+        raise
+
+
+async def safe_edit(message, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None):
+    is_media = bool(message.video or message.animation or message.photo or message.document)
+    try:
+        if is_media:
+            return await message.edit_caption(
+                caption=text[:1020],
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
         return await message.edit_text(
             text=text,
             parse_mode=ParseMode.HTML,
@@ -375,13 +459,42 @@ async def safe_edit(message, text: str, reply_markup: Optional[InlineKeyboardMar
         if "message is not modified" in msg:
             return None
         if "style" in msg and reply_markup is not None:
+            stripped = strip_button_styles(reply_markup)
+            if is_media:
+                return await message.edit_caption(
+                    caption=text[:1020],
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=stripped,
+                )
             return await message.edit_text(
                 text=text,
                 parse_mode=ParseMode.HTML,
-                reply_markup=strip_button_styles(reply_markup),
+                reply_markup=stripped,
                 disable_web_page_preview=True,
             )
         raise
+
+
+async def fetch_user_dp_bytes(bot, user_id: int) -> Optional[bytes]:
+    now = time.time()
+    cached = AVATAR_CACHE.get(user_id)
+    if cached and (now - cached[0]) < 600:
+        return cached[1]
+    try:
+        photos = await bot.get_user_profile_photos(user_id=user_id, limit=1)
+        if photos and photos.total_count > 0 and photos.photos:
+            sizes = photos.photos[0]
+            target = sizes[1] if len(sizes) >= 2 else sizes[-1]
+            tg_file = await bot.get_file(target.file_id)
+            data = bytes(await tg_file.download_as_bytearray())
+            AVATAR_CACHE[user_id] = (now, data)
+            if len(AVATAR_CACHE) > 500:
+                AVATAR_CACHE.pop(next(iter(AVATAR_CACHE)), None)
+            return data
+    except Exception:
+        logger.debug("DP fetch skipped for %s", user_id, exc_info=True)
+    AVATAR_CACHE[user_id] = (now, None)
+    return None
 
 
 def get_rank_badge(points: int) -> str:
@@ -414,10 +527,9 @@ def build_option_rows(options: list[str], callback_prefix: str) -> list[list[Inl
     for i, opt in enumerate(options):
         badge = OPTION_BADGES[i] if i < len(OPTION_BADGES) else f"🔹 {i + 1}"
         style = OPTION_STYLES[i] if i < len(OPTION_STYLES) else "primary"
-        label = f"{badge}. {str(opt)[:52]}"
+        label = f"{badge}. {str(opt)[:45]}"
         buttons.append(colored_btn(label, callback_data=f"{callback_prefix}:{i}", style=style))
 
-    # Short options look ultra-clean in a 2x2 colored grid; longer options stack neatly 1 per row
     if len(buttons) == 4 and max(len(str(o)) for o in options) <= 13:
         return [[buttons[0], buttons[1]], [buttons[2], buttons[3]]]
     return [[b] for b in buttons]
@@ -429,21 +541,18 @@ def build_group_question_text(
     answered_count: int = 0,
     first_winner: Optional[str] = None,
 ) -> str:
-    lang_tag = "🇮🇳 Malayalam GK" if question in ML_QUESTION_SET else "🌍 English GK"
+    lang_tag = "🇮🇳 Malayalam GK" if question in ML_QUESTION_SET else "🌍 Auto GK"
     safe_q = html.escape(question)
     stats_line = (
         f"👥 Answered: <b>{answered_count}</b>"
         + (f"  •  ⚡ First: <b>{html.escape(first_winner)}</b>" if first_winner else "")
     )
     return (
-        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
-        "┃   🧠 <b>QUIZORA GK QUIZ</b>   ┃\n"
-        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        f"📌 <b>Q#{q_number}</b>  •  {lang_tag}  •  ⏱️ 30m Auto\n\n"
+        f"🎬 <b>QUIZORA VIDEO GK QUIZ</b>  •  <b>Q#{q_number}</b> ({lang_tag})\n"
         f"<blockquote>❓ <b>{safe_q}</b></blockquote>\n"
-        f"🏆 Correct: <b>+{CORRECT_POINTS} Pts</b>  •  🔥 Streak Active\n"
+        f"🏆 Correct: <b>+{CORRECT_POINTS} Pts</b>  •  ⏱️ 30m Auto  •  🔄 Non-Repeat\n"
         f"{stats_line}\n"
-        "👇 <i>താഴെയുള്ള ശരിയായ ഓപ്ഷൻ തിരഞ്ഞെടുക്കൂ!</i>"
+        "👇 <i>താഴെയുള്ള ശരിയായ ഓപ്ഷൻ തിരഞ്ഞെടുക്കൂ! (Video Reply ലഭിക്കും)</i>"
     )
 
 
@@ -488,28 +597,31 @@ def build_dm_home_text(user, newly_claimed: bool = False, from_group: bool = Fal
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃   ✨ <b>QUIZORA QUIZ HUB</b>   ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        f"👋 സ്വാഗതം, <b>{safe_name}</b>!\n\n"
+        f"👋 സ്വാഗതം, <b>{safe_name}</b>!  (<code>ID: {user.id}</code>)\n\n"
         f"{banner}"
         f"🎖 Rank: <b>{rank_title}</b>\n"
         f"💎 DM & Bonus Points: <b>{total_dm_pts}</b>\n"
         f"🔥 Current Streak: <b>{streak}</b>\n\n"
-        "📌 <b>നിങ്ങൾക്ക് ഇവിടെ എന്ത് ചെയ്യാം?</b>\n"
-        "• 🧠 <b>Play Solo Quiz</b> — എപ്പോൾ വേണമെങ്കിലും DM-ൽ കളിക്കാം\n"
+        "📌 <b>താഴെയുള്ള ബട്ടണുകൾ വഴി എല്ലാം തിരഞ്ഞെടുക്കാം:</b>\n"
+        "• 🎬 <b>Video Solo Quiz</b> — Video ചോദ്യം + DP Video Reply\n"
+        "• 🧠 <b>Fast Solo Quiz</b> — വേഗത്തിൽ കളിക്കാൻ\n"
         "• 🎁 <b>Daily Bonus</b> — ദിവസവും +25 Points സ്വന്തമാക്കാം\n"
-        "• 👤 <b>My Profile</b> — Rank, Accuracy & Streak കാണാം\n"
-        "• 👥 <b>Group Auto-Quiz</b> — 30 മിനിറ്റിൽ പുതിയ ചോദ്യങ്ങൾ!"
+        "• 👤 <b>My Profile</b> — Rank, Accuracy & Streak കാണാം"
     )
 
 
 def build_dm_home_markup(bot_username: Optional[str]) -> InlineKeyboardMarkup:
     rows = [
-        [colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")],
+        [
+            colored_btn("🎬 Video Quiz (DM)", callback_data="solo_video", style="success"),
+            colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary"),
+        ],
         [
             colored_btn("🎁 Daily Bonus (+25)", callback_data="daily_bonus", style="primary"),
             colored_btn("👤 My Profile", callback_data="menu_profile", style="primary"),
         ],
         [
-            colored_btn("🏆 Global Top", callback_data="menu_global_top", style="primary"),
+            colored_btn("🏆 Global Top 10", callback_data="menu_global_top", style="primary"),
             colored_btn("❓ Rules & Help", callback_data="menu_help", style="primary"),
         ],
     ]
@@ -553,7 +665,6 @@ def build_profile_text(user, chat_id: Optional[int], is_group: bool) -> str:
         rows = database.get_leaderboard(chat_id)
         pos = next((idx for idx, r in enumerate(rows, 1) if r.get("user_id") == user.id), None)
         if pos is None:
-            # Fallback if database.get_leaderboard doesn't include user_id in older schema
             uname = user.username
             fname = user.first_name
             pos = next(
@@ -577,7 +688,8 @@ def build_profile_text(user, chat_id: Optional[int], is_group: bool) -> str:
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃   👤 <b>QUIZORA PROFILE</b>   ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        f"🪪 <b>{safe_name}</b>  •  <code>{uname_line}</code>\n"
+        f"🪪 <b>{safe_name}</b>  •  <code>ID: {user.id}</code>\n"
+        f"🔗 {uname_line}\n"
         f"🎖 Badge: <b>{rank_badge}</b>\n"
         f"📡 Status: {dm_status}\n\n"
         f"⭐ <b>Total Score: {display_total} Points</b>\n"
@@ -621,9 +733,6 @@ def build_group_leaderboard_text(chat_id: int, user_id: Optional[int] = None, us
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# Helpers & Core Bot Flow
-# ---------------------------------------------------------------------------
 def is_owner(user_id: int) -> bool:
     return OWNER_ID != 0 and user_id == OWNER_ID
 
@@ -653,11 +762,14 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE, chat_id: Optional[in
         finally:
             database.clear_last_question_message(chat_id)
 
-    if not QUESTIONS:
-        logger.error("Question bank is empty.")
-        return False
+    question, options, correct, lang = await asyncio.to_thread(
+        gk_engine.get_next_unique_question,
+        EXTRAS_DB_PATH,
+        f"chat:{chat_id}",
+        ALL_ML_QUESTIONS,
+        ALL_EN_QUESTIONS,
+    )
 
-    question, options, correct = random.choice(QUESTIONS)
     question_id = database.save_question(chat_id, question, correct)
     q_number = extras_next_q_number(chat_id)
 
@@ -675,17 +787,40 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE, chat_id: Optional[in
         oldest_key = next(iter(GROUP_Q_META))
         GROUP_Q_META.pop(oldest_key, None)
 
-    text = build_group_question_text(q_number, question)
+    caption = build_group_question_text(q_number, question)
     markup = build_group_question_markup(question_id, options, context.bot.username, chat_id)
+    lang_label = "MALAYALAM GK" if lang == "ML" else "AUTO GK"
 
     try:
-        sent = await safe_send(context.bot, chat_id, text, reply_markup=markup)
+        async with VIDEO_SEMAPHORE:
+            video_bytes = await asyncio.to_thread(
+                video_gen.make_question_video,
+                q_number,
+                question,
+                options,
+                lang_label,
+                CORRECT_POINTS,
+            )
+        sent = await safe_send_video(
+            context.bot,
+            chat_id,
+            video_bytes=video_bytes,
+            filename=f"quizora_q{q_number}.mp4",
+            caption=caption,
+            reply_markup=markup,
+        )
         database.save_last_question_message(chat_id, sent.message_id)
-        logger.info("Question #%s sent to %s", q_number, chat_id)
+        logger.info("Video Question #%s sent to %s", q_number, chat_id)
         return True
     except Exception:
-        logger.exception("Question sending failed: %s", chat_id)
-        return False
+        logger.exception("Video question sending failed; falling back to text: %s", chat_id)
+        try:
+            sent = await safe_send(context.bot, chat_id, caption, reply_markup=markup)
+            database.save_last_question_message(chat_id, sent.message_id)
+            return True
+        except Exception:
+            logger.exception("Fallback question sending also failed: %s", chat_id)
+            return False
 
 
 async def start_quiz_in_chat(context: ContextTypes.DEFAULT_TYPE, chat) -> bool:
@@ -704,10 +839,10 @@ async def start_quiz_in_chat(context: ContextTypes.DEFAULT_TYPE, chat) -> bool:
         context.bot,
         chat.id,
         (
-            "🎉 <b>QUIZORA QUIZ STARTED!</b>\n\n"
-            "ആദ്യത്തെ ചോദ്യം ഇതാ വരുന്നു! 🧠\n"
-            "⏰ ഇനി ഓരോ <b>30 മിനിറ്റിലും</b> പുതിയ ചോദ്യം വരും.\n"
-            f"🏆 ശരിയുത്തരത്തിന് <b>+{CORRECT_POINTS} Points</b>!"
+            "🎉 <b>QUIZORA VIDEO QUIZ STARTED!</b>\n\n"
+            "ആദ്യത്തെ Video ചോദ്യം ഇതാ വരുന്നു! 🎬🧠\n"
+            "⏰ ഇനി ഓരോ <b>30 മിനിറ്റിലും</b> പുതിയ Non-Repeating GK ചോദ്യം വരും.\n"
+            f"🏆 ശരിയുത്തരത്തിന് <b>+{CORRECT_POINTS} Points</b> + DP Video Reply!"
         ),
         reply_markup=start_markup,
     )
@@ -722,9 +857,61 @@ async def start_quiz_in_chat(context: ContextTypes.DEFAULT_TYPE, chat) -> bool:
     return True
 
 
-# ---------------------------------------------------------------------------
-# Command Handlers
-# ---------------------------------------------------------------------------
+async def send_answer_video_reply(
+    bot,
+    target_message,
+    user,
+    chat_id: Optional[int],
+    is_correct: bool,
+    streak: int,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    snap = get_user_points_snapshot(user.id, chat_id)
+    avatar_bytes = await fetch_user_dp_bytes(bot, user.id)
+    display_name = user.first_name or user.username or "Player"
+    safe_name = html.escape(display_name)
+    mention = f'<a href="tg://user?id={user.id}">{safe_name}</a>'
+
+    async with VIDEO_SEMAPHORE:
+        video_bytes = await asyncio.to_thread(
+            video_gen.make_answer_result_video,
+            user_id=user.id,
+            name=display_name,
+            avatar_bytes=avatar_bytes,
+            is_correct=is_correct,
+            earned_pts=CORRECT_POINTS if is_correct else 0,
+            group_pts=snap["group_pts"],
+            total_pts=snap["total_pts"],
+            streak=streak,
+            rank_title=snap["rank"],
+        )
+
+    if is_correct:
+        caption = (
+            f"🎉 <b>CONGRATS {mention}!</b>\n"
+            f"🆔 User ID: <code>{user.id}</code>\n"
+            f"✅ <b>ശരിയുത്തരം! (+{CORRECT_POINTS} Points)</b>\n"
+            f"⭐ Total Profile Points: <b>{snap['total_pts']}</b>  |  🏅 Group: <b>{snap['group_pts']}</b>\n"
+            f"🔥 Streak: <b>{streak}</b>  •  🎖 {snap['rank']}"
+        )
+    else:
+        caption = (
+            f"❌ <b>WRONG ANSWER — {mention}</b>\n"
+            f"🆔 User ID: <code>{user.id}</code>\n"
+            f"⭐ Current Points: <b>{snap['total_pts']}</b>  |  🏅 Group: <b>{snap['group_pts']}</b>\n"
+            "⏳ <b>അടുത്ത ചോദ്യത്തിന് കാത്തിരിക്കുക!</b>\n"
+            "<i>Next question ഉടൻ ready ആകും — Good luck next time! 💪</i>"
+        )
+
+    await safe_reply_video(
+        target_message,
+        video_bytes=video_bytes,
+        filename=f"result_{user.id}.mp4",
+        caption=caption,
+        reply_markup=reply_markup,
+    )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     user = update.effective_user
@@ -732,7 +919,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         bot_username = context.bot.username
-        rows = [[colored_btn("🧠 Start Group Quiz", callback_data="startquiz", style="success")]]
+        rows = [[colored_btn("🎬 Start Group Video Quiz", callback_data="startquiz", style="success")]]
         if bot_username:
             rows.append(
                 [
@@ -746,15 +933,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(
             update.message,
             (
-                "👋 <b>QUIZORA GK QUIZ BOT</b>\n\n"
-                "ഗ്രൂപ്പിൽ Quiz തുടങ്ങാൻ താഴെയുള്ള ബട്ടൺ അമർത്തൂ!\n"
+                "👋 <b>QUIZORA GK VIDEO QUIZ BOT</b>\n\n"
+                "ഗ്രൂപ്പിൽ Video Quiz തുടങ്ങാൻ താഴെയുള്ള ബട്ടൺ അമർത്തൂ!\n"
                 "🎁 Bot DM-ൽ പോയി /start അടിച്ചാൽ <b>+50 Welcome Bonus</b> ലഭിക്കും!"
             ),
             reply_markup=InlineKeyboardMarkup(rows),
         )
         return
 
-    # Private DM /start
     newly_claimed = extras_mark_dm_started(user.id, user.username, user.first_name)
     arg = context.args[0] if context.args else ""
     from_group = arg.startswith("grp_") or arg == "claim50"
@@ -771,7 +957,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     bot_username = context.bot.username
     rows = []
     if update.effective_chat.type == ChatType.PRIVATE:
-        rows.append([colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")])
+        rows.append([
+            colored_btn("🎬 Video Quiz (DM)", callback_data="solo_video", style="success"),
+            colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary"),
+        ])
         rows.append([colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")])
     elif bot_username:
         rows.append(
@@ -788,17 +977,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         update.message,
         (
             "❓ <b>QUIZORA HELP &amp; COMMANDS</b>\n\n"
-            "🧠 /quiz — Start 30-Min Auto Quiz (Group)\n"
-            "⚡ /nextq — Send Next Question Now (Admin)\n"
+            "🎬 /quiz — Start 30-Min Auto Video Quiz (Group)\n"
+            "⚡ /nextq — Send Next Video Question Now (Admin)\n"
             "🛑 /stopquiz — Stop Auto Quiz (Admin)\n"
             "👤 /profile — Your Full Rank &amp; Stats\n"
             "⭐ /score — Quick Score Check\n"
             "🏆 /top — Group Leaderboard\n"
             "🎁 /daily — Claim Daily +25 Bonus (DM)\n\n"
             "📌 <b>Quiz Rules:</b>\n"
-            "• ഓരോ ചോദ്യത്തിനും ഒരിക്കൽ മാത്രം ഉത്തരം നൽകാം.\n"
-            f"• ശരിയുത്തരത്തിന് <b>+{CORRECT_POINTS} Points</b> + 🔥 Streak.\n"
-            "• ഓരോ 30 മിനിറ്റിലും പുതിയ ചോദ്യം വരും.\n"
+            "• ചോദ്യങ്ങൾ Video ആയിട്ട് വരും, താഴെ Option Buttons ഉണ്ടാകും.\n"
+            "• ഉത്തരം പറയുമ്പോൾ നിങ്ങളുടെ DP &amp; Points Video Reply ആയി വരും.\n"
+            "• വന്ന ചോദ്യം ഒരിക്കലും ആവർത്തിക്കില്ല (Auto GK).\n"
             f"📢 Channel: {CHANNEL_URL}"
         ),
         reply_markup=InlineKeyboardMarkup(rows) if rows else None,
@@ -810,9 +999,12 @@ async def quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         await safe_reply(
             update.message,
-            "🧠 ഗ്രൂപ്പിൽ <code>/quiz</code> ഉപയോഗിക്കൂ — അല്ലെങ്കിൽ DM-ൽ <b>Solo Quiz</b> കളിക്കാം!",
+            "🧠 ഗ്രൂപ്പിൽ <code>/quiz</code> ഉപയോഗിക്കൂ — അല്ലെങ്കിൽ DM-ൽ <b>Video Quiz</b> കളിക്കാം!",
             reply_markup=InlineKeyboardMarkup(
-                [[colored_btn("🧠 Play Solo Quiz Now", callback_data="solo_next", style="success")]]
+                [
+                    [colored_btn("🎬 Play Video Quiz (DM)", callback_data="solo_video", style="success")],
+                    [colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary")],
+                ]
             ),
         )
         return
@@ -876,7 +1068,10 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             ]
         )
     elif not is_group:
-        rows.append([colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")])
+        rows.append([
+            colored_btn("🎬 Video Quiz (DM)", callback_data="solo_video", style="success"),
+            colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary"),
+        ])
         rows.append([colored_btn("🏠 Main Hub", callback_data="menu_home", style="primary")])
 
     await safe_reply(
@@ -934,7 +1129,10 @@ async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         msg,
         reply_markup=InlineKeyboardMarkup(
             [
-                [colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")],
+                [
+                    colored_btn("🎬 Video Quiz", callback_data="solo_video", style="success"),
+                    colored_btn("🧠 Fast Solo", callback_data="solo_next", style="primary"),
+                ],
                 [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
             ]
         ),
@@ -973,7 +1171,7 @@ async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     database.register_group_for_broadcast(chat.id, chat.title or "Telegram Group")
 
-    rows = [[colored_btn("🧠 Quiz Start ചെയ്യൂ", callback_data="startquiz", style="success")]]
+    rows = [[colored_btn("🎬 Video Quiz Start ചെയ്യൂ", callback_data="startquiz", style="success")]]
     if context.bot.username:
         rows.append(
             [
@@ -989,11 +1187,11 @@ async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             context.bot,
             chat.id,
             (
-                "👋 <b>QUIZORA GK QUIZ BOT</b>\n\n"
-                "ഈ ഗ്രൂപ്പിൽ Quiz തുടങ്ങാൻ താഴെയുള്ള ബട്ടൺ അമർത്തൂ "
-                "അല്ലെങ്കിൽ <code>/quiz</code> എന്ന് type ചെയ്യൂ! 🧠\n\n"
-                f"🏆 ശരിയുത്തരത്തിന് <b>+{CORRECT_POINTS} Points</b>\n"
-                "⏰ ഓരോ 30 മിനിറ്റിലും പുതിയ ചോദ്യം\n"
+                "👋 <b>QUIZORA GK VIDEO QUIZ BOT</b>\n\n"
+                "ഈ ഗ്രൂപ്പിൽ Video Quiz തുടങ്ങാൻ താഴെയുള്ള ബട്ടൺ അമർത്തൂ "
+                "അല്ലെങ്കിൽ <code>/quiz</code> എന്ന് type ചെയ്യൂ! 🎬🧠\n\n"
+                f"🏆 ശരിയുത്തരത്തിന് <b>+{CORRECT_POINTS} Points</b> + DP Video Reply\n"
+                "⏰ ഓരോ 30 മിനിറ്റിലും പുതിയ Non-Repeating GK ചോദ്യം\n"
                 "🎁 DM-ൽ Start അടിച്ചാൽ <b>+50 Bonus Points</b>!"
             ),
             reply_markup=InlineKeyboardMarkup(rows),
@@ -1059,36 +1257,64 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Callback Handlers (Group Quiz, Solo DM Quiz, Menus, Profiles)
-# ---------------------------------------------------------------------------
-async def send_or_edit_solo_question(query, user) -> None:
+async def send_or_edit_solo_question(query, user, as_video: bool = False) -> None:
     global DM_SOLO_COUNTER
     DM_SOLO_COUNTER += 1
     qid = DM_SOLO_COUNTER
-    question, options, correct = random.choice(QUESTIONS)
+
+    question, options, correct, lang = await asyncio.to_thread(
+        gk_engine.get_next_unique_question,
+        EXTRAS_DB_PATH,
+        f"user:{user.id}",
+        ALL_ML_QUESTIONS,
+        ALL_EN_QUESTIONS,
+    )
+
     DM_SOLO_SESSIONS[qid] = {
         "user_id": user.id,
         "question": question,
         "options": options,
         "correct": correct,
+        "as_video": as_video,
     }
     if len(DM_SOLO_SESSIONS) > 1000:
         oldest = next(iter(DM_SOLO_SESSIONS))
         DM_SOLO_SESSIONS.pop(oldest, None)
 
-    lang_tag = "🇮🇳 Malayalam GK" if question in ML_QUESTION_SET else "🌍 English GK"
+    lang_tag = "🇮🇳 Malayalam GK" if lang == "ML" else "🌍 Auto GK"
     text = (
-        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
-        "┃   🧠 <b>SOLO DM QUIZ</b>   ┃\n"
-        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        f"{lang_tag}  •  🏆 +{CORRECT_POINTS} Pts\n\n"
+        f"🎬 <b>SOLO {'VIDEO ' if as_video else ''}DM QUIZ</b>  •  {lang_tag}\n"
         f"<blockquote>❓ <b>{html.escape(question)}</b></blockquote>\n"
+        f"🏆 Correct: <b>+{CORRECT_POINTS} Pts</b>  •  🔄 Non-Repeat\n"
         "👇 <i>ശരിയായ ഉത്തരം തിരഞ്ഞെടുക്കൂ!</i>"
     )
     rows = build_option_rows(options, f"solo_ans:{qid}")
     rows.append([colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")])
-    await safe_edit(query.message, text, reply_markup=InlineKeyboardMarkup(rows))
+    markup = InlineKeyboardMarkup(rows)
+
+    if as_video:
+        async with VIDEO_SEMAPHORE:
+            vbytes = await asyncio.to_thread(
+                video_gen.make_question_video,
+                qid,
+                question,
+                options,
+                "MALAYALAM GK" if lang == "ML" else "AUTO GK",
+                CORRECT_POINTS,
+            )
+        await safe_send_video(
+            query.get_bot(),
+            user.id,
+            video_bytes=vbytes,
+            filename=f"solo_q{qid}.mp4",
+            caption=text,
+            reply_markup=markup,
+        )
+    else:
+        if query.message and (query.message.video or query.message.photo or query.message.animation):
+            await safe_send(query.get_bot(), user.id, text, reply_markup=markup)
+        else:
+            await safe_edit(query.message, text, reply_markup=markup)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1099,13 +1325,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data == "startquiz":
         if chat and await start_quiz_in_chat(context, chat):
-            await query.answer("Quiz started! 🎉")
+            await query.answer("Video Quiz started! 🎬🎉")
         else:
             await query.answer("✅ Quiz ഇതിനകം പ്രവർത്തിക്കുന്നുണ്ട്!", show_alert=True)
         return
 
     if data == "info":
-        await query.answer("🧠 QUIZORA GK QUIZ — 30-Min Auto Quiz!", show_alert=True)
+        await query.answer("🧠 QUIZORA VIDEO GK QUIZ — 30-Min Auto Quiz!", show_alert=True)
         return
 
     if data == "quick_top" and chat:
@@ -1127,30 +1353,34 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await safe_send(context.bot, chat.id, build_profile_text(user, chat.id, True))
         return
 
-    # DM Menu Callbacks
     if data == "menu_home":
         await query.answer()
         extras_mark_dm_started(user.id, user.username, user.first_name)
-        await safe_edit(
-            query.message,
-            build_dm_home_text(user),
-            reply_markup=build_dm_home_markup(context.bot.username),
-        )
+        text = build_dm_home_text(user)
+        markup = build_dm_home_markup(context.bot.username)
+        if query.message and (query.message.video or query.message.photo or query.message.animation):
+            await safe_send(context.bot, user.id, text, reply_markup=markup)
+        else:
+            await safe_edit(query.message, text, reply_markup=markup)
         return
 
     if data == "menu_profile":
         await query.answer()
         extras_mark_dm_started(user.id, user.username, user.first_name)
-        await safe_edit(
-            query.message,
-            build_profile_text(user, None, False),
-            reply_markup=InlineKeyboardMarkup(
+        markup = InlineKeyboardMarkup(
+            [
                 [
-                    [colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")],
-                    [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
-                ]
-            ),
+                    colored_btn("🎬 Video Quiz (DM)", callback_data="solo_video", style="success"),
+                    colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary"),
+                ],
+                [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
+            ]
         )
+        text = build_profile_text(user, None, False)
+        if query.message and (query.message.video or query.message.photo or query.message.animation):
+            await safe_send(context.bot, user.id, text, reply_markup=markup)
+        else:
+            await safe_edit(query.message, text, reply_markup=markup)
         return
 
     if data == "menu_global_top":
@@ -1167,37 +1397,45 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 name = html.escape(r["first_name"] or r["username"] or "Player")
                 lines.append(f"{badge} {name} — <b>{r['dm_pts']} pts</b> (🔥 {r['best_streak']})")
             txt = "\n".join(lines)
-        await safe_edit(
-            query.message,
-            txt,
-            reply_markup=InlineKeyboardMarkup(
+        markup = InlineKeyboardMarkup(
+            [
                 [
-                    [colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")],
-                    [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
-                ]
-            ),
+                    colored_btn("🎬 Video Quiz (DM)", callback_data="solo_video", style="success"),
+                    colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary"),
+                ],
+                [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
+            ]
         )
+        if query.message and (query.message.video or query.message.photo or query.message.animation):
+            await safe_send(context.bot, user.id, txt, reply_markup=markup)
+        else:
+            await safe_edit(query.message, txt, reply_markup=markup)
         return
 
     if data == "menu_help":
         await query.answer()
-        await safe_edit(
-            query.message,
-            (
-                "❓ <b>QUIZORA RULES &amp; REWARDS</b>\n\n"
-                f"🎁 Welcome Bonus: <b>+{WELCOME_BONUS_POINTS} Points</b>\n"
-                f"📅 Daily Check-In: <b>+{DAILY_BONUS_POINTS} Points</b>\n"
-                f"✅ Correct Answer: <b>+{CORRECT_POINTS} Points</b>\n"
-                "⏰ Group Auto-Quiz: <b>Every 30 Minutes</b>\n\n"
-                "ഗ്രൂപ്പിലും DM-ലും ഒരേപോലെ കളിച്ച് <b>💎 Grand Legend</b> ആകൂ!"
-            ),
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [colored_btn("🧠 Play Solo Quiz", callback_data="solo_next", style="success")],
-                    [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
-                ]
-            ),
+        txt = (
+            "❓ <b>QUIZORA RULES &amp; REWARDS</b>\n\n"
+            f"🎁 Welcome Bonus: <b>+{WELCOME_BONUS_POINTS} Points</b>\n"
+            f"📅 Daily Check-In: <b>+{DAILY_BONUS_POINTS} Points</b>\n"
+            f"✅ Correct Answer: <b>+{CORRECT_POINTS} Points</b>\n"
+            "🎬 Group &amp; DM Video Questions + DP Video Replies\n"
+            "🔄 Non-Repeating Auto-Generated GK Questions\n"
+            "⏰ Group Auto-Quiz: <b>Every 30 Minutes</b>"
         )
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    colored_btn("🎬 Video Quiz (DM)", callback_data="solo_video", style="success"),
+                    colored_btn("🧠 Fast Solo Quiz", callback_data="solo_next", style="primary"),
+                ],
+                [colored_btn("🏠 Back to Hub", callback_data="menu_home", style="primary")],
+            ]
+        )
+        if query.message and (query.message.video or query.message.photo or query.message.animation):
+            await safe_send(context.bot, user.id, txt, reply_markup=markup)
+        else:
+            await safe_edit(query.message, txt, reply_markup=markup)
         return
 
     if data == "daily_bonus":
@@ -1216,7 +1454,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "solo_next":
         await query.answer()
         extras_mark_dm_started(user.id, user.username, user.first_name)
-        await send_or_edit_solo_question(query, user)
+        await send_or_edit_solo_question(query, user, as_video=False)
+        return
+
+    if data == "solo_video":
+        await query.answer("🎬 Video ചോദ്യം തയ്യാറാക്കുന്നു...")
+        extras_mark_dm_started(user.id, user.username, user.first_name)
+        await send_or_edit_solo_question(query, user, as_video=True)
         return
 
     if data.startswith("solo_ans:"):
@@ -1256,28 +1500,50 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     f"✅ ശരിയുത്തരം: <b>{OPTION_PLAIN_LETTERS[correct_idx]}. {correct_text}</b>"
                 )
 
-            await safe_edit(
-                query.message,
-                (
-                    f"<blockquote>❓ <b>{html.escape(session['question'])}</b></blockquote>\n\n"
-                    f"{result_block}"
-                ),
-                reply_markup=InlineKeyboardMarkup(
+            if session.get("as_video"):
+                solo_markup = InlineKeyboardMarkup(
                     [
-                        [colored_btn("➡️ Next Question", callback_data="solo_next", style="success")],
+                        [
+                            colored_btn("🎬 Next Video Question", callback_data="solo_video", style="success"),
+                            colored_btn("🧠 Fast Mode", callback_data="solo_next", style="primary"),
+                        ],
                         [
                             colored_btn("👤 My Profile", callback_data="menu_profile", style="primary"),
                             colored_btn("🏠 Hub", callback_data="menu_home", style="primary"),
                         ],
                     ]
-                ),
-            )
+                )
+                await send_answer_video_reply(
+                    context.bot,
+                    query.message,
+                    user=user,
+                    chat_id=None,
+                    is_correct=is_correct,
+                    streak=st["current_streak"],
+                    reply_markup=solo_markup,
+                )
+            else:
+                await safe_edit(
+                    query.message,
+                    f"<blockquote>❓ <b>{html.escape(session['question'])}</b></blockquote>\n\n{result_block}",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                colored_btn("➡️ Next Question", callback_data="solo_next", style="success"),
+                                colored_btn("🎬 Video Mode", callback_data="solo_video", style="primary"),
+                            ],
+                            [
+                                colored_btn("👤 My Profile", callback_data="menu_profile", style="primary"),
+                                colored_btn("🏠 Hub", callback_data="menu_home", style="primary"),
+                            ],
+                        ]
+                    ),
+                )
         except Exception:
             logger.exception("Solo answer error")
             await query.answer("Something went wrong.", show_alert=True)
         return
 
-    # Group Question Answer Handler
     if not data.startswith("answer:"):
         await query.answer()
         return
@@ -1287,7 +1553,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         question_id = int(qid_str)
         selected = int(sel_str)
 
-        # Require DM /start before answering in group so everyone joins Bot DM!
         if REQUIRE_DM_START and not extras_has_dm(user.id):
             await query.answer(
                 "🔒 ആദ്യം Bot DM-ൽ /start അടിക്കൂ!\n\n"
@@ -1312,28 +1577,41 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             logger.debug("features.record_answer skipped", exc_info=True)
 
         if result in ("correct", "wrong"):
+            is_correct = result == "correct"
             st = extras_record_answer(
                 user.id,
                 user.username,
                 user.first_name,
-                is_correct=(result == "correct"),
+                is_correct=is_correct,
             )
-            if result == "correct":
+
+            if is_correct:
                 await query.answer(
-                    f"🎉 Correct Answer! +{CORRECT_POINTS} Points\n🔥 Streak: {st['current_streak']}",
-                    show_alert=True,
+                    f"🎉 Correct! +{CORRECT_POINTS} Pts • Video Reply വരുന്നു...",
+                    show_alert=False,
                 )
             else:
                 await query.answer(
-                    "❌ Wrong Answer! അടുത്ത ചോദ്യത്തിൽ ശ്രമിക്കൂ 💪",
-                    show_alert=True,
+                    "❌ Wrong Answer! Good Luck Next Time...",
+                    show_alert=False,
                 )
 
-            # Live-update group question footer (throttled to avoid flood limits)
+            try:
+                await send_answer_video_reply(
+                    context.bot,
+                    query.message,
+                    user=user,
+                    chat_id=query.message.chat_id,
+                    is_correct=is_correct,
+                    streak=st["current_streak"],
+                )
+            except Exception:
+                logger.exception("Failed sending answer DP video reply")
+
             meta = GROUP_Q_META.get(question_id)
             if meta is not None:
                 meta["answered_users"].add(user.id)
-                if result == "correct" and meta["first_winner"] is None:
+                if is_correct and meta["first_winner"] is None:
                     meta["first_winner"] = user.first_name or user.username or "Player"
                     force_edit = True
                 else:
@@ -1373,9 +1651,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pass
 
 
-# ---------------------------------------------------------------------------
-# Startup & Job Restoration
-# ---------------------------------------------------------------------------
 async def restore_quizzes(application: Application) -> None:
     for group in database.get_active_groups():
         chat_id = group["chat_id"]
@@ -1394,8 +1669,8 @@ async def post_init(application: Application) -> None:
     await restore_quizzes(application)
     await application.bot.set_my_commands(
         [
-            BotCommand("quiz", "Start 30m GK Quiz"),
-            BotCommand("nextq", "Next Question (Admin)"),
+            BotCommand("quiz", "Start 30m Video GK Quiz"),
+            BotCommand("nextq", "Next Video Question (Admin)"),
             BotCommand("stopquiz", "Stop Quiz (Admin)"),
             BotCommand("profile", "Your Profile & Rank"),
             BotCommand("score", "Your Points"),
@@ -1407,7 +1682,7 @@ async def post_init(application: Application) -> None:
     await application.bot.set_my_commands(
         [
             BotCommand("start", "Open Quizora Hub"),
-            BotCommand("quiz", "Play Solo Quiz"),
+            BotCommand("quiz", "Play Video / Solo Quiz"),
             BotCommand("daily", "Claim Daily +25 Bonus"),
             BotCommand("profile", "My Profile & Streak"),
             BotCommand("top", "Global Top Players"),
@@ -1432,7 +1707,6 @@ def main() -> None:
 
     application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
-    # Register upgraded commands & callbacks first so DM /start, profile & colored UI take priority
     application.add_handler(ChatMemberHandler(bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("menu", start_command))
@@ -1456,7 +1730,7 @@ def main() -> None:
     features.setup(application)
     application.add_error_handler(error_handler)
 
-    print("QUIZORA BOT STARTING...")
+    print("QUIZORA VIDEO QUIZ BOT STARTING...")
     application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
