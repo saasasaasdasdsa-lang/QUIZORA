@@ -86,9 +86,6 @@ def today(offset: int = 0) -> str:
     return str(dt.datetime.now(IST).date() + dt.timedelta(days=offset))
 
 
-# ---------------------------------------------------------------------------
-# Colored Button & Safe HTML Helpers
-# ---------------------------------------------------------------------------
 def colored_btn(
     text: str,
     callback_data: Optional[str] = None,
@@ -189,9 +186,6 @@ def build_option_rows(options: list[str], callback_prefix: str) -> list[list[Inl
     return [[b] for b in buttons]
 
 
-# ---------------------------------------------------------------------------
-# Player, DM Tracking & Merged Leaderboard (features.db + quizora.db)
-# ---------------------------------------------------------------------------
 def player(user) -> dict:
     with db:
         db.execute("INSERT OR IGNORE INTO players(id) VALUES(?)", (user.id,))
@@ -215,7 +209,6 @@ def player(user) -> dict:
 
 
 def mark_dm_started(user) -> bool:
-    """Marks user as DM-verified and grants +50 one-time welcome bonus if not already claimed."""
     database.register_user(user.id, user.username, user.first_name)
     player(user)
     newly_claimed = database.claim_bonus(user.id)
@@ -264,7 +257,7 @@ def record_answer(query, result: str, question_text: Optional[str] = None) -> No
         if p["play_day"] != today():
             streak = streak + 1 if p["play_day"] == today(-1) else 1
         else:
-            streak = max(1, streak + 1) if streak >= 0 else 1
+            streak = max(1, streak + 1)
     else:
         if p["play_day"] != today():
             streak = streak if p["play_day"] == today(-1) else 0
@@ -282,7 +275,6 @@ def record_answer(query, result: str, question_text: Optional[str] = None) -> No
 
 
 def get_merged_global_leaderboard(limit: int = 15) -> list[dict]:
-    """Merges old scores from both features.db (players) and quizora.db (scores + bonus_claims)."""
     merged: dict[int, dict] = {}
 
     for r in db.execute("SELECT id, name, points, streak, best_streak FROM players").fetchall():
@@ -486,9 +478,6 @@ def build_profile_text(user, chat_id: Optional[int], is_group: bool) -> str:
     )
 
 
-# ---------------------------------------------------------------------------
-# DM Menu & Solo Category Quiz UI
-# ---------------------------------------------------------------------------
 def main_menu(bot_username: Optional[str] = None) -> InlineKeyboardMarkup:
     rows = [
         [
