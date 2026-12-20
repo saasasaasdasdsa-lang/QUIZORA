@@ -662,7 +662,7 @@ async def my_chat_member_handler(update: Update, context: ContextTypes.DEFAULT_T
     if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
     new_status = change.new_chat_member.status
-    if new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+    if new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
         qdb.update_group_field(chat.id, "access_status", "inaccessible", 0)
         schedule_group_quiz(context.application, chat.id, 0)
         qdb.log_activity(0, chat.id, "bot_removed", f"Status changed to {new_status}")
@@ -723,7 +723,7 @@ async def new_member_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # 4. UNIFIED NAVIGATION & CALLBACK ROUTER
 # ===========================================================================
 async def _get_user_admin_active_groups(bot, user_id: int) -> list[dict]:
-    """Return ONLY active registered groups where bot is present AND user_id is ADMIN/CREATOR."""
+    """Return ONLY active registered groups where bot is present AND user_id is ADMIN/OWNER."""
     admin_groups: list[dict] = []
     for g in qdb.list_groups():
         if g.get("access_status") != "active":
@@ -733,7 +733,7 @@ async def _get_user_admin_active_groups(bot, user_id: int) -> list[dict]:
             continue
         try:
             member = await bot.get_chat_member(cid, user_id)
-            if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
                 admin_groups.append(g)
         except (Forbidden, BadRequest, TelegramError):
             # Bot removed, no access, or chat unreachable — never expose in admin list
@@ -746,7 +746,7 @@ async def _is_live_group_admin_or_owner(bot, chat_id: int, user_id: int) -> bool
         return True
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
     except (Forbidden, BadRequest, TelegramError):
         return False
 
