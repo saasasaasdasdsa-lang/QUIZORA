@@ -1936,3 +1936,4 @@ def get_broadcast_recipients() -> List[int]:
         groups = [int(r["chat_id"]) for r in conn.execute("SELECT chat_id FROM q_groups WHERE access_status='active'").fetchall()]
         conn.close()
     return list(dict.fromkeys(users + groups))
+    
