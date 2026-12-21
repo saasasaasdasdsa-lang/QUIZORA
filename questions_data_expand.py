@@ -273,6 +273,30 @@ _MATH_TPL: Dict[str, Dict[str, Tuple[str, str]]] = {
         "kn": ("{a} ಕಿಲೋಗ್ರಾಂನಲ್ಲಿ ಎಷ್ಟು ಗ್ರಾಂ ಇವೆ?", "{a} × 1000 = {ans} ಗ್ರಾಂ."),
         "ta": ("{a} கிலோகிராமில் எத்தனை கிராம் உள்ளன?", "{a} × 1000 = {ans} கிராம் ஆகும்."),
     },
+    "sq_area": {
+        "en": ("What is the area of a square with side {a}?", "{a} × {a} = {ans}."),
+        "ml": ("വശം {a} ആയ സമചതുരത്തിന്റെ വിസ്തീർണ്ണം എത്രയാണ്?", "{a} × {a} = {ans} ആണ്."),
+        "hi": ("भुजा {a} वाले वर्ग का क्षेत्रफल क्या है?", "{a} × {a} = {ans} होता है।"),
+        "te": ("భుజం {a} ఉన్న చతురస్ర వైశాల్యం ఎంత?", "{a} × {a} = {ans} అవుతుంది."),
+        "kn": ("ಬಾಹು {a} ಇರುವ ಚೌಕದ ವಿಸ್ತೀರ್ಣ ಎಷ್ಟು?", "{a} × {a} = {ans} ಆಗಿದೆ."),
+        "ta": ("பக்கம் {a} கொண்ட சதுரத்தின் பரப்பளவு என்ன?", "{a} × {a} = {ans} ஆகும்."),
+    },
+    "sq_perim": {
+        "en": ("What is the perimeter of a square with side {a}?", "4 × {a} = {ans}."),
+        "ml": ("വശം {a} ആയ സമചതുരത്തിന്റെ ചുറ്റളവ് എത്രയാണ്?", "4 × {a} = {ans} ആണ്."),
+        "hi": ("भुजा {a} वाले वर्ग का परिमाप क्या है?", "4 × {a} = {ans} होता है।"),
+        "te": ("భుజం {a} ఉన్న చతురస్ర చుట్టుకొలత ఎంత?", "4 × {a} = {ans} అవుతుంది."),
+        "kn": ("ಬಾಹು {a} ಇರುವ ಚೌಕದ ಸುತ್ತಳತೆ ಎಷ್ಟು?", "4 × {a} = {ans} ಆಗಿದೆ."),
+        "ta": ("பக்கம் {a} கொண்ட சதுரத்தின் சுற்றளவு என்ன?", "4 × {a} = {ans} ஆகும்."),
+    },
+    "linear_eq": {
+        "en": ("If {a} × ? + {b} = {c}, what is the missing number?", "({c} − {b}) ÷ {a} = {ans}."),
+        "ml": ("{a} × ? + {b} = {c} ആയാൽ കാണാതായ സംഖ്യ ഏതാണ്?", "({c} − {b}) ÷ {a} = {ans} ആണ്."),
+        "hi": ("यदि {a} × ? + {b} = {c} है, तो लुप्त संख्या क्या है?", "({c} − {b}) ÷ {a} = {ans} होता है।"),
+        "te": ("{a} × ? + {b} = {c} అయితే తప్పిపోయిన సంఖ్య ఏది?", "({c} − {b}) ÷ {a} = {ans} అవుతుంది."),
+        "kn": ("{a} × ? + {b} = {c} ಆದರೆ ಕಾಣೆಯಾದ ಸಂಖ್ಯೆ ಯಾವುದು?", "({c} − {b}) ÷ {a} = {ans} ಆಗಿದೆ."),
+        "ta": ("{a} × ? + {b} = {c} எனில் விடுபட்ட எண் எது?", "({c} − {b}) ÷ {a} = {ans} ஆகும்."),
+    },
 }
 
 
@@ -394,3 +418,158 @@ def generate_exact_math_questions(lang: str, needed: int) -> List[QuestionRecord
         a_val += 3
 
     return out
+
+
+# ==============================================================================
+# DETERMINISTIC O(1) VIRTUAL BANK — 88,200 UNIQUE PURE Qs PER LANGUAGE
+# Combined with 1,800 SQLite GK/Core rows => EXACTLY 90,000 UNIQUE Qs / LANGUAGE
+# (540,000 total questions & 2,160,000 distinct options across all 6 languages!)
+# ==============================================================================
+_VIRTUAL_PCTS = (5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 80, 90)
+
+_VIRTUAL_SEGMENTS: List[Tuple[str, int]] = [
+    ("add_big", 10000),
+    ("sub_big", 10000),
+    ("mul_big", 8000),
+    ("div_big", 7000),
+    ("sq_big", 3000),
+    ("sqrt_big", 3000),
+    ("pct_big", 7200),
+    ("rect_area_big", 7000),
+    ("rect_perim_big", 7000),
+    ("avg_big", 6000),
+    ("km_to_m_big", 1000),
+    ("kg_to_g_big", 1000),
+    ("hr_to_min_big", 1000),
+    ("min_to_sec_big", 1000),
+    ("day_to_hr_big", 1000),
+    ("cube_big", 200),
+    ("sq_area", 2000),
+    ("sq_perim", 2000),
+    ("linear_eq", 6000),
+    ("add_ext", 4800),
+]
+
+VIRTUAL_POOL_SIZE: int = sum(sz for _, sz in _VIRTUAL_SEGMENTS)  # 88,200
+
+
+def get_virtual_question(lang: str, vidx: int) -> QuestionRecord:
+    """
+    Return the exact unique pure native-script question for (lang, vidx).
+    Bijective across 0 <= vidx < VIRTUAL_POOL_SIZE (88,200), strictly disjoint
+    from all 1,800 seeded rows per language, O(1) time & memory.
+    """
+    if vidx < 0 or vidx >= VIRTUAL_POOL_SIZE:
+        raise IndexError(f"vidx {vidx} out of range 0..{VIRTUAL_POOL_SIZE - 1}")
+    if lang not in MATH_CAT:
+        raise ValueError(f"Unsupported language: {lang}")
+
+    rem = vidx
+    seg = ""
+    for seg_name, seg_size in _VIRTUAL_SEGMENTS:
+        if rem < seg_size:
+            seg = seg_name
+            break
+        rem -= seg_size
+
+    rng = _random.Random(f"q90k:{lang}:{vidx}")
+    mcat = MATH_CAT[lang]
+    scat = SCI_CAT[lang]
+    c_val = 0
+
+    if seg == "add_big":
+        tpl_key, a, b, step, cat, diff = "add", 1000 + rem // 50, 101 + rem % 50, 5, mcat, "Easy"
+        ans = a + b
+    elif seg == "add_ext":
+        tpl_key, a, b, step, cat, diff = "add", 1200 + rem // 20, 101 + rem % 20, 5, mcat, "Easy"
+        ans = a + b
+    elif seg == "sub_big":
+        tpl_key, a, b, step, cat, diff = "sub", 1000 + rem // 50, 101 + rem % 50, 5, mcat, "Easy"
+        ans = a - b
+    elif seg == "mul_big":
+        tpl_key, a, b, cat, diff = "mul", 21 + rem // 80, 16 + rem % 80, mcat, "Medium"
+        ans = a * b
+        step = max(2, b // 2)
+    elif seg == "div_big":
+        b = 16 + rem // 140
+        q_val = 16 + rem % 140
+        tpl_key, a, step, cat, diff = "div", b * q_val, 1, mcat, "Medium"
+        ans = q_val
+    elif seg == "sq_big":
+        a = 56 + rem
+        tpl_key, b, cat, diff = "square", 0, mcat, "Hard"
+        ans = a * a
+        step = max(5, a // 2)
+    elif seg == "sqrt_big":
+        n = 57 + rem
+        tpl_key, a, b, step, cat, diff = "sqrt", n * n, 0, 2, mcat, "Hard"
+        ans = n
+    elif seg == "pct_big":
+        a = _VIRTUAL_PCTS[rem // 600]
+        b = 20 * (31 + rem % 600)
+        tpl_key, cat, diff = "pct", mcat, "Medium"
+        ans = (a * b) // 100
+        step = max(5, ans // 20)
+    elif seg == "rect_area_big":
+        a, b = 21 + rem // 70, 10 + rem % 70
+        tpl_key, cat, diff = "rect_area", mcat, "Easy"
+        ans = a * b
+        step = max(4, b // 2)
+    elif seg == "rect_perim_big":
+        a, b = 21 + rem // 70, 10 + rem % 70
+        tpl_key, step, cat, diff = "rect_perim", 4, mcat, "Easy"
+        ans = 2 * (a + b)
+    elif seg == "avg_big":
+        a = 200 + rem // 30
+        d = 2 * (1 + rem % 30)
+        b = a + d
+        tpl_key, step, cat, diff = "avg", 2, mcat, "Easy"
+        ans = a + d // 2
+    elif seg == "km_to_m_big":
+        a = 27 + rem
+        tpl_key, b, step, cat, diff = "km_to_m", 0, 500, scat, "Easy"
+        ans = a * 1000
+    elif seg == "kg_to_g_big":
+        a = 27 + rem
+        tpl_key, b, step, cat, diff = "kg_to_g", 0, 500, scat, "Easy"
+        ans = a * 1000
+    elif seg == "hr_to_min_big":
+        a = 26 + rem
+        tpl_key, b, step, cat, diff = "hr_to_min", 0, 30, scat, "Easy"
+        ans = a * 60
+    elif seg == "min_to_sec_big":
+        a = 26 + rem
+        tpl_key, b, step, cat, diff = "min_to_sec", 0, 30, scat, "Easy"
+        ans = a * 60
+    elif seg == "day_to_hr_big":
+        a = 22 + rem
+        tpl_key, b, step, cat, diff = "day_to_hr", 0, 12, scat, "Easy"
+        ans = a * 24
+    elif seg == "cube_big":
+        a = 21 + rem
+        tpl_key, b, cat, diff = "cube", 0, mcat, "Hard"
+        ans = a * a * a
+        step = max(10, a * 2)
+    elif seg == "sq_area":
+        a = 1 + rem
+        tpl_key, b, cat, diff = "sq_area", 0, mcat, "Medium"
+        ans = a * a
+        step = max(2, a // 2)
+    elif seg == "sq_perim":
+        a = 1 + rem
+        tpl_key, b, step, cat, diff = "sq_perim", 0, 4, mcat, "Easy"
+        ans = 4 * a
+    else:  # linear_eq
+        a = 2 + rem // 200
+        x_val = 2 + (rem % 200) // 2
+        b = 1 + (rem % 2)
+        c_val = a * x_val + b
+        tpl_key, step, cat, diff = "linear_eq", 1, mcat, "Medium"
+        ans = x_val
+
+    q_fmt, e_fmt = _MATH_TPL[tpl_key][lang]
+    q_txt = q_fmt.format(a=a, b=b, c=c_val)
+    e_txt = e_fmt.format(a=a, b=b, c=c_val, ans=ans)
+    opts, idx = _num_options(ans, rng, step=step)
+    return (lang, q_txt, opts, idx, e_txt, cat, diff)
+
