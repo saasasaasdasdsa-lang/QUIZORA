@@ -163,7 +163,7 @@ SEED_QUESTIONS: List[QuestionRecord] = [
 ]
 
 # ==============================================================================
-# STRUCTURED 5-LANGUAGE EXPANSION -> EXACTLY 500 UNIQUE QUESTIONS PER LANGUAGE
+# STRUCTURED 6-LANGUAGE EXPANSION -> EXACTLY 1,800 UNIQUE QUESTIONS PER LANGUAGE
 # ==============================================================================
 import random as _random
 
@@ -180,6 +180,7 @@ from questions_data_gk import (
     SPORTS_TROPHIES,
     WORLD_RIVERS,
 )
+from questions_data_expand import REV_TPL, generate_exact_math_questions
 import questions_data_ta as _ta
 from questions_data_world import (
     CONTINENTS,
@@ -318,7 +319,7 @@ def _pick_options(correct: str, pool: List[str], rng: _random.Random) -> Tuple[L
     return opts, opts.index(correct)
 
 
-def _build_500_per_language(curated: List[QuestionRecord], target: int = 500) -> List[QuestionRecord]:
+def _build_per_language(curated: List[QuestionRecord], target: int = 1800) -> List[QuestionRecord]:
     by_lang: Dict[str, List[QuestionRecord]] = {l: [] for l in LANGUAGE_ORDER}
     seen_q: Dict[str, set] = {l: set() for l in LANGUAGE_ORDER}
 
@@ -332,6 +333,13 @@ def _build_500_per_language(curated: List[QuestionRecord], target: int = 500) ->
         seen_q[lang].add(norm)
         by_lang[lang].append(rec)
 
+    def _unique_reverse_pairs(pairs: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+        """Keep ONLY strict 1-to-1 pairs so reverse questions never have ambiguous multiple correct answers."""
+        counts_b: Dict[str, int] = {}
+        for _, b in pairs:
+            counts_b[b] = counts_b.get(b, 0) + 1
+        return [(a, b) for a, b in pairs if counts_b[b] == 1]
+
     # 1. Preserve all curated classic questions first
     for rec in curated:
         _add(rec)
@@ -339,7 +347,7 @@ def _build_500_per_language(curated: List[QuestionRecord], target: int = 500) ->
     # Deterministic RNG per language so option ordering is stable across restarts
     def _build_for_lang(lang: str) -> None:
         li = _LANG_IDX[lang]
-        rng = _random.Random(f"quizora_500_{lang}")
+        rng = _random.Random(f"quizora_1800_{lang}")
 
         def _emit(tpl_key: str, pairs: List[Tuple[str, str]], pool: List[str], cat_key: str, diff: str) -> None:
             q_fmt, e_fmt = _TPL[tpl_key][li]
@@ -350,65 +358,72 @@ def _build_500_per_language(curated: List[QuestionRecord], target: int = 500) ->
                 opts, c_idx = _pick_options(b, pool, rng)
                 _add((lang, q_fmt.format(a=a), opts, c_idx, e_fmt.format(a=a, b=b), cat_name, diff))
 
-        # World Capitals (125)
+        def _emit_rev(tpl_key: str, pairs: List[Tuple[str, str]], cat_key: str, diff: str) -> None:
+            if tpl_key not in REV_TPL:
+                return
+            q_fmt, e_fmt = REV_TPL[tpl_key][lang]
+            cat_name = _CAT[cat_key][li]
+            a_pool = [a for a, _ in pairs]
+            for a, b in _unique_reverse_pairs(pairs):
+                if len(by_lang[lang]) >= target:
+                    return
+                opts, c_idx = _pick_options(a, a_pool, rng)
+                _add((lang, q_fmt.format(b=b), opts, c_idx, e_fmt.format(a=a, b=b), cat_name, diff))
+
         cap_pairs = [(c[li], k[li]) for c, k in WORLD_CAPITALS]
-        _emit("world_cap", cap_pairs, [k for _, k in cap_pairs], "geo", "Medium")
-
-        # Indian States & UTs (36)
         st_pairs = [(s[li], k[li]) for s, k in INDIA_STATES]
-        _emit("india_state", st_pairs, [k for _, k in st_pairs], "geo", "Easy")
-
-        # World Currencies (50)
         cur_pairs = [(c[li], u[li]) for c, u in WORLD_CURRENCIES]
-        _emit("world_cur", cur_pairs, [u for _, u in cur_pairs], "gk", "Medium")
-
-        # World Continents (50)
         cont_pool = [ct[li] for ct in CONTINENTS]
         cont_pairs = [(c[li], cont_pool[ci]) for c, ci in WORLD_CONTINENTS]
-        _emit("world_cont", cont_pairs, cont_pool, "geo", "Easy")
-
-        # Famous Inventions & Scientists (40)
         inv_pairs = [(x[li], y[li]) for x, y in INVENTIONS]
-        _emit("invention", inv_pairs, [y for _, y in inv_pairs], "sci", "Medium")
-
-        # Classic Books & Authors (35)
         bk_pairs = [(x[li], y[li]) for x, y in BOOKS]
-        _emit("book", bk_pairs, [y for _, y in bk_pairs], "lit", "Medium")
-
-        # World Landmarks (35)
         lm_pairs = [(x[li], y[li]) for x, y in LANDMARKS]
-        _emit("landmark", lm_pairs, [y for _, y in lm_pairs], "geo", "Easy")
-
-        # Indian Culture, Temples, Parks & Lakes (45)
         if_pairs = [(x[li], y[li]) for x, y in INDIA_FACTS]
-        _emit("india_fact", if_pairs, [y for _, y in if_pairs], "cul", "Medium")
-
-        # Scientific Units (30)
         su_pairs = [(x[li], y[li]) for x, y in SCIENCE_UNITS]
-        _emit("unit", su_pairs, [y for _, y in su_pairs], "sci", "Hard")
-
-        # History Milestones & Years (35)
         yr_pairs = [(ev[li], yr) for ev, yr in HISTORY_YEARS]
-        _emit("history_yr", yr_pairs, [yr for _, yr in yr_pairs], "his", "Hard")
-
-        # Sports Team Sizes (15)
         ts_pairs = [(sp[li], cnt) for sp, cnt in SPORTS_TEAM_SIZES]
-        _emit("team_size", ts_pairs, ["4", "5", "6", "7", "8", "9", "10", "11", "12", "15"], "spt", "Easy")
-
-        # Sports Trophies (15)
         tr_pairs = [(t[li], s[li]) for t, s in SPORTS_TROPHIES]
-        _emit("trophy", tr_pairs, [s for _, s in tr_pairs], "spt", "Medium")
-
-        # Famous World Rivers (20)
         rv_pairs = [(r[li], c[li]) for r, c in WORLD_RIVERS]
-        _emit("river", rv_pairs, [c for _, c in rv_pairs], "geo", "Medium")
-
-        # Extra Astronomy & Chemistry GK (20)
         ex_pairs = [(a[li], b[li]) for a, b in EXTRA_GK_PAIRS]
+
+        # Forward GK (~598 Qs)
+        _emit("world_cap", cap_pairs, [k for _, k in cap_pairs], "geo", "Medium")
+        _emit("india_state", st_pairs, [k for _, k in st_pairs], "geo", "Easy")
+        _emit("world_cur", cur_pairs, [u for _, u in cur_pairs], "gk", "Medium")
+        _emit("world_cont", cont_pairs, cont_pool, "geo", "Easy")
+        _emit("invention", inv_pairs, [y for _, y in inv_pairs], "sci", "Medium")
+        _emit("book", bk_pairs, [y for _, y in bk_pairs], "lit", "Medium")
+        _emit("landmark", lm_pairs, [y for _, y in lm_pairs], "geo", "Easy")
+        _emit("india_fact", if_pairs, [y for _, y in if_pairs], "cul", "Medium")
+        _emit("unit", su_pairs, [y for _, y in su_pairs], "sci", "Hard")
+        _emit("history_yr", yr_pairs, [yr for _, yr in yr_pairs], "his", "Hard")
+        _emit("team_size", ts_pairs, ["4", "5", "6", "7", "8", "9", "10", "11", "12", "15"], "spt", "Easy")
+        _emit("trophy", tr_pairs, [s for _, s in tr_pairs], "spt", "Medium")
+        _emit("river", rv_pairs, [c for _, c in rv_pairs], "geo", "Medium")
         _emit("extra_gk", ex_pairs, [b for _, b in ex_pairs], "sci", "Easy")
 
+        # Verified 1-to-1 Reverse GK (~450+ Qs)
+        _emit_rev("world_cap", cap_pairs, "geo", "Medium")
+        _emit_rev("india_state", st_pairs, "geo", "Easy")
+        _emit_rev("world_cur", cur_pairs, "gk", "Medium")
+        _emit_rev("invention", inv_pairs, "sci", "Medium")
+        _emit_rev("book", bk_pairs, "lit", "Medium")
+        _emit_rev("landmark", lm_pairs, "geo", "Medium")
+        _emit_rev("india_fact", if_pairs, "cul", "Medium")
+        _emit_rev("unit", su_pairs, "sci", "Hard")
+        _emit_rev("history_yr", yr_pairs, "his", "Hard")
+        _emit_rev("trophy", tr_pairs, "spt", "Medium")
+        _emit_rev("river", rv_pairs, "geo", "Medium")
+        _emit_rev("extra_gk", ex_pairs, "sci", "Easy")
+
+        # Exact verified native-script Math, Geometry & Science Unit Conversions -> exact target
+        needed = target - len(by_lang[lang])
+        if needed > 0:
+            for rec in generate_exact_math_questions(lang, needed):
+                _add(rec)
+
     def _build_ta() -> None:
-        rng = _random.Random("quizora_500_ta")
+        rng = _random.Random("quizora_1800_ta")
         for q_txt, opts, c_idx, exp, cat_name, diff in _ta.TA_CURATED:
             _add(("ta", q_txt, list(opts), int(c_idx), exp, cat_name, diff))
 
@@ -421,65 +436,71 @@ def _build_500_per_language(curated: List[QuestionRecord], target: int = 500) ->
                 opts, c_idx = _pick_options(b, pool, rng)
                 _add(("ta", q_fmt.format(a=a), opts, c_idx, e_fmt.format(a=a, b=b), cat_name, diff))
 
+        def _emit_ta_rev(tpl_key: str, pairs: List[Tuple[str, str]], cat_key: str, diff: str) -> None:
+            if tpl_key not in REV_TPL:
+                return
+            q_fmt, e_fmt = REV_TPL[tpl_key]["ta"]
+            cat_name = _ta.TA_CAT[cat_key]
+            a_pool = [a for a, _ in pairs]
+            for a, b in _unique_reverse_pairs(pairs):
+                if len(by_lang["ta"]) >= target:
+                    return
+                opts, c_idx = _pick_options(a, a_pool, rng)
+                _add(("ta", q_fmt.format(b=b), opts, c_idx, e_fmt.format(a=a, b=b), cat_name, diff))
+
         def _lu(table: Dict[str, str], key: str) -> str:
             return table[key]
 
-        # World Capitals (125)
         cap_pairs = [(_lu(_ta.TA_COUNTRIES, c[0]), _lu(_ta.TA_CITIES, k[0])) for c, k in WORLD_CAPITALS]
-        _emit_ta("world_cap", cap_pairs, [k for _, k in cap_pairs], "geo", "Medium")
-
-        # Indian States & UTs (36)
         st_pairs = [(_lu(_ta.TA_STATES, s[0]), _lu(_ta.TA_STATE_CAPS, k[0])) for s, k in INDIA_STATES]
-        _emit_ta("india_state", st_pairs, [k for _, k in st_pairs], "geo", "Easy")
-
-        # World Currencies (50)
         cur_pairs = [(_lu(_ta.TA_COUNTRIES, c[0]), _lu(_ta.TA_CURRENCIES, u[0])) for c, u in WORLD_CURRENCIES]
-        _emit_ta("world_cur", cur_pairs, [u for _, u in cur_pairs], "gk", "Medium")
-
-        # World Continents (50)
         cont_pool = [_lu(_ta.TA_CONTINENTS, ct[0]) for ct in CONTINENTS]
         cont_pairs = [(_lu(_ta.TA_COUNTRIES, c[0]), cont_pool[ci]) for c, ci in WORLD_CONTINENTS]
-        _emit_ta("world_cont", cont_pairs, cont_pool, "geo", "Easy")
-
-        # Famous Inventions & Scientists (40)
         inv_pairs = [(_lu(_ta.TA_INV_ITEM, x[0]), _lu(_ta.TA_PEOPLE, y[0])) for x, y in INVENTIONS]
-        _emit_ta("invention", inv_pairs, [y for _, y in inv_pairs], "sci", "Medium")
-
-        # Classic Books & Authors (35)
         bk_pairs = [(_lu(_ta.TA_BOOKS, x[0]), _lu(_ta.TA_PEOPLE, y[0])) for x, y in BOOKS]
-        _emit_ta("book", bk_pairs, [y for _, y in bk_pairs], "lit", "Medium")
-
-        # World Landmarks (35)
         lm_pairs = [(_lu(_ta.TA_LANDMARKS, x[0]), _lu(_ta.TA_COUNTRIES, y[0])) for x, y in LANDMARKS]
-        _emit_ta("landmark", lm_pairs, [y for _, y in lm_pairs], "geo", "Easy")
-
-        # Indian Culture, Temples, Parks & Lakes (45)
         if_pairs = [(_lu(_ta.TA_INDIA_FACTS, x[0]), _lu(_ta.TA_STATES, y[0])) for x, y in INDIA_FACTS]
-        _emit_ta("india_fact", if_pairs, [y for _, y in if_pairs], "cul", "Medium")
-
-        # Scientific Units (30)
         su_pairs = [(_lu(_ta.TA_UNITS_Q, x[0]), _lu(_ta.TA_UNITS_A, y[0])) for x, y in SCIENCE_UNITS]
-        _emit_ta("unit", su_pairs, [y for _, y in su_pairs], "sci", "Hard")
-
-        # History Milestones & Years (35)
         yr_pairs = [(_lu(_ta.TA_HISTORY, ev[0]), yr) for ev, yr in HISTORY_YEARS]
-        _emit_ta("history_yr", yr_pairs, [yr for _, yr in yr_pairs], "his", "Hard")
-
-        # Sports Team Sizes (15)
         ts_pairs = [(_lu(_ta.TA_SPORTS, sp[0]), cnt) for sp, cnt in SPORTS_TEAM_SIZES]
-        _emit_ta("team_size", ts_pairs, ["4", "5", "6", "7", "8", "9", "10", "11", "12", "15"], "spt", "Easy")
-
-        # Sports Trophies (15)
         tr_pairs = [(_lu(_ta.TA_TROPHIES, t[0]), _lu(_ta.TA_SPORTS, s[0])) for t, s in SPORTS_TROPHIES]
-        _emit_ta("trophy", tr_pairs, [s for _, s in tr_pairs], "spt", "Medium")
-
-        # Famous World Rivers (20)
         rv_pairs = [(_lu(_ta.TA_RIVERS, r[0]), _lu(_ta.TA_COUNTRIES, c[0])) for r, c in WORLD_RIVERS]
-        _emit_ta("river", rv_pairs, [c for _, c in rv_pairs], "geo", "Medium")
-
-        # Extra Astronomy & Chemistry GK (20)
         ex_pairs = [(_lu(_ta.TA_EXTRA_Q, a[0]), _lu(_ta.TA_EXTRA_A, b[0])) for a, b in EXTRA_GK_PAIRS]
+
+        # Forward GK
+        _emit_ta("world_cap", cap_pairs, [k for _, k in cap_pairs], "geo", "Medium")
+        _emit_ta("india_state", st_pairs, [k for _, k in st_pairs], "geo", "Easy")
+        _emit_ta("world_cur", cur_pairs, [u for _, u in cur_pairs], "gk", "Medium")
+        _emit_ta("world_cont", cont_pairs, cont_pool, "geo", "Easy")
+        _emit_ta("invention", inv_pairs, [y for _, y in inv_pairs], "sci", "Medium")
+        _emit_ta("book", bk_pairs, [y for _, y in bk_pairs], "lit", "Medium")
+        _emit_ta("landmark", lm_pairs, [y for _, y in lm_pairs], "geo", "Easy")
+        _emit_ta("india_fact", if_pairs, [y for _, y in if_pairs], "cul", "Medium")
+        _emit_ta("unit", su_pairs, [y for _, y in su_pairs], "sci", "Hard")
+        _emit_ta("history_yr", yr_pairs, [yr for _, yr in yr_pairs], "his", "Hard")
+        _emit_ta("team_size", ts_pairs, ["4", "5", "6", "7", "8", "9", "10", "11", "12", "15"], "spt", "Easy")
+        _emit_ta("trophy", tr_pairs, [s for _, s in tr_pairs], "spt", "Medium")
+        _emit_ta("river", rv_pairs, [c for _, c in rv_pairs], "geo", "Medium")
         _emit_ta("extra_gk", ex_pairs, [b for _, b in ex_pairs], "sci", "Easy")
+
+        # Verified 1-to-1 Reverse GK
+        _emit_ta_rev("world_cap", cap_pairs, "geo", "Medium")
+        _emit_ta_rev("india_state", st_pairs, "geo", "Easy")
+        _emit_ta_rev("world_cur", cur_pairs, "gk", "Medium")
+        _emit_ta_rev("invention", inv_pairs, "sci", "Medium")
+        _emit_ta_rev("book", bk_pairs, "lit", "Medium")
+        _emit_ta_rev("landmark", lm_pairs, "geo", "Medium")
+        _emit_ta_rev("india_fact", if_pairs, "cul", "Medium")
+        _emit_ta_rev("unit", su_pairs, "sci", "Hard")
+        _emit_ta_rev("history_yr", yr_pairs, "his", "Hard")
+        _emit_ta_rev("trophy", tr_pairs, "spt", "Medium")
+        _emit_ta_rev("river", rv_pairs, "geo", "Medium")
+        _emit_ta_rev("extra_gk", ex_pairs, "sci", "Easy")
+
+        needed = target - len(by_lang["ta"])
+        if needed > 0:
+            for rec in generate_exact_math_questions("ta", needed):
+                _add(rec)
 
     for _lang in LANGUAGE_ORDER:
         if _lang == "ta":
@@ -493,7 +514,7 @@ def _build_500_per_language(curated: List[QuestionRecord], target: int = 500) ->
     return combined
 
 
-SEED_QUESTIONS = _build_500_per_language(SEED_QUESTIONS, target=500)
+SEED_QUESTIONS = _build_per_language(SEED_QUESTIONS, target=1800)
 
 # Legacy exports required by existing features.py (`from questions import QUESTIONS_EN, QUESTIONS_ML`)
 QUESTIONS_ML: List[Tuple[str, List[str], int]] = [
