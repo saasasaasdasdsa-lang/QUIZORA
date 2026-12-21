@@ -475,19 +475,21 @@ def init_and_migrate() -> Dict[str, Any]:
                     (k, json.dumps(v), now_ts()),
                 )
 
-            # Seed strict 5-language question bank idempotently
+            # Seed strict 6-language question bank idempotently (batched for fast 10k+ startup)
             ts = now_ts()
-            for lang, q, opts, idx, exp, cat, diff in SEED_QUESTIONS:
-                if lang not in SUPPORTED_LANGUAGES or len(opts) != 4 or not (0 <= idx <= 3):
-                    continue
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO q_questions
-                        (lang, question, options_json, correct_index, explanation, category, difficulty, is_active, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-                    """,
-                    (lang, q.strip(), json.dumps(opts, ensure_ascii=False), idx, exp.strip(), cat.strip(), diff.strip(), ts),
-                )
+            batch = [
+                (lang, q.strip(), json.dumps(opts, ensure_ascii=False), idx, exp.strip(), cat.strip(), diff.strip(), ts)
+                for lang, q, opts, idx, exp, cat, diff in SEED_QUESTIONS
+                if lang in SUPPORTED_LANGUAGES and len(opts) == 4 and 0 <= idx <= 3
+            ]
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO q_questions
+                    (lang, question, options_json, correct_index, explanation, category, difficulty, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                batch,
+            )
 
             conn.commit()
         finally:
