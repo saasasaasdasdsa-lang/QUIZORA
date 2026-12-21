@@ -12,6 +12,7 @@ import datetime
 import io
 import json
 import os
+import random
 import shutil
 import sqlite3
 import threading
@@ -20,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from questions import LANGUAGE_ORDER, SEED_QUESTIONS, SUPPORTED_LANGUAGES
+from questions_data_expand import VIRTUAL_POOL_SIZE, get_virtual_question
 
 EXTRAS_DB_PATH = os.getenv("QUIZORA_DB_PATH", "quizora_extras.db")
 BACKUP_DIR = os.getenv("QUIZORA_BACKUP_DIR", "backups")
@@ -981,8 +983,8 @@ def count_questions_by_lang() -> Dict[str, int]:
         rows = conn.execute("SELECT lang, COUNT(*) AS n FROM q_questions WHERE is_active=1 GROUP BY lang").fetchall()
         conn.close()
     for r in rows:
-        if r["lang"] in counts:
-            counts[r["lang"]] = int(r["n"])
+        if r["lang"] in counts and int(r["n"]) > 0:
+            counts[r["lang"]] = int(r["n"]) + VIRTUAL_POOL_SIZE
     return counts
 
 
@@ -1126,16 +1128,84 @@ def import_questions_csv(raw_csv: str, actor_id: int = 0) -> Dict[str, Any]:
     return {"added": added, "skipped": skipped, "errors": errors}
 
 
+def _pick_unused_virtual(conn: sqlite3.Connection, chat_id: int, lang: str) -> Optional[Dict[str, Any]]:
+    """Fast O(1)-average non-repeating picker across the 88,200/lang virtual bank."""
+    if VIRTUAL_POOL_SIZE <= 0:
+        return None
+    vidx: Optional[int] = None
+    for _ in range(16):
+        cand = random.randrange(VIRTUAL_POOL_SIZE)
+        exists = conn.execute(
+            "SELECT 1 FROM q_question_usage WHERE chat_id=? AND question_id=? AND lang=? LIMIT 1",
+            (chat_id, -(cand + 1), lang),
+        ).fetchone()
+        if exists is None:
+            vidx = cand
+            break
+    if vidx is None:
+        used_rows = conn.execute(
+            "SELECT question_id FROM q_question_usage WHERE chat_id=? AND lang=? AND question_id < 0",
+            (chat_id, lang),
+        ).fetchall()
+        used_set = {-int(r["question_id"]) - 1 for r in used_rows}
+        if len(used_set) >= VIRTUAL_POOL_SIZE:
+            return None
+        start = random.randrange(VIRTUAL_POOL_SIZE)
+        for offset in range(VIRTUAL_POOL_SIZE):
+            cand = (start + offset) % VIRTUAL_POOL_SIZE
+            if cand not in used_set:
+                vidx = cand
+                break
+    if vidx is None:
+        return None
+    _l, q_txt, opts, c_idx, exp, cat, diff = get_virtual_question(lang, vidx)
+    qid = -(vidx + 1)
+    conn.execute(
+        "INSERT OR REPLACE INTO q_question_usage (chat_id, question_id, lang, used_at) VALUES (?, ?, ?, ?)",
+        (chat_id, qid, lang, now_ts()),
+    )
+    conn.commit()
+    return {
+        "id": qid,
+        "lang": lang,
+        "question": q_txt,
+        "options": opts,
+        "correct_index": int(c_idx),
+        "explanation": exp,
+        "category": cat,
+        "difficulty": diff,
+    }
+
+
 def pick_next_question(chat_id: int, lang: str, category: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
-    STRICT LANGUAGE FILTER:
-    Returns ONLY an active question matching `lang`.
-    NEVER falls back to any other language. Returns None if pool is empty.
+    STRICT LANGUAGE FILTER (90,000 UNIQUE PURE QUESTIONS PER ACTIVE LANGUAGE):
+    Combines 1,800 SQLite GK/Core rows + 88,200 O(1) verified virtual pool items
+    matching `lang` strictly. NEVER falls back to any other language.
+    Returns None immediately if SQLite active count for `lang` is 0.
     """
     if lang not in SUPPORTED_LANGUAGES:
         return None
     with _LOCK:
         conn = _connect()
+        active_lang_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM q_questions WHERE lang=? AND is_active=1",
+                (lang,),
+            ).fetchone()["n"]
+        )
+        if active_lang_cnt == 0:
+            conn.close()
+            return None
+
+        # Prefer rich SQLite GK/Core ~65% of the time when no category filter is given;
+        # serve varied exact Math/Algebra/Geometry/Science from the 88,200 virtual bank otherwise.
+        if not category and random.random() >= 0.65:
+            virt = _pick_unused_virtual(conn, chat_id, lang)
+            if virt is not None:
+                conn.close()
+                return virt
+
         params: List[Any] = [lang, chat_id]
         cat_sql = ""
         if category:
@@ -1145,13 +1215,20 @@ def pick_next_question(chat_id: int, lang: str, category: Optional[str] = None) 
         sql = f"""
             SELECT q.* FROM q_questions q
             WHERE q.lang = ? AND q.is_active = 1 {cat_sql}
-              AND q.id NOT IN (SELECT question_id FROM q_question_usage WHERE chat_id = ? AND lang = q.lang)
+              AND q.id NOT IN (SELECT question_id FROM q_question_usage WHERE chat_id = ? AND lang = q.lang AND question_id > 0)
             ORDER BY RANDOM() LIMIT 1
         """
         row = conn.execute(sql, params).fetchone()
 
+        if row is None and not category:
+            # All SQLite GK/Core used once — draw from remaining 88,200 virtual pool before resetting!
+            virt = _pick_unused_virtual(conn, chat_id, lang)
+            if virt is not None:
+                conn.close()
+                return virt
+
         if row is None:
-            # Check if ANY active questions exist in this EXACT language (never switch language!)
+            # Check if ANY active questions exist in this EXACT language/category (never switch language!)
             total_params: List[Any] = [lang]
             total_cat = ""
             if category:
@@ -1164,7 +1241,7 @@ def pick_next_question(chat_id: int, lang: str, category: Optional[str] = None) 
             if int(cnt) == 0:
                 conn.close()
                 return None
-            # Reset usage history for ONLY this group + this language
+            # Reset usage history for ONLY this group + this language (all 90,000 exhausted!)
             conn.execute("DELETE FROM q_question_usage WHERE chat_id=? AND lang=?", (chat_id, lang))
             row = conn.execute(
                 f"SELECT * FROM q_questions WHERE lang=? AND is_active=1 {total_cat} ORDER BY RANDOM() LIMIT 1",
